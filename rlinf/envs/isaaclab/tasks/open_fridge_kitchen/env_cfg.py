@@ -50,10 +50,10 @@ from .placement import arena_open_fridge_fridge_root_pos, arena_open_fridge_robo
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 _DEFAULT_ARENA_ASSETS = str(_REPO_ROOT / ".assets" / "isaaclab_arena")
 
-# Arena DROID control: sim.dt (1/120 s) x decimation (8) = 15 Hz.
+# Isaac Lab CRI-F: one physics step per command, both 1/15 s.
 _DROID_CONTROL_HZ = 15.0
-_ISAACLAB_DECIMATION = 8
-_ISAACLAB_SIM_DT = 1.0 / 120.0
+_ISAACLAB_DECIMATION = 1
+_ISAACLAB_SIM_DT = 1.0 / _DROID_CONTROL_HZ
 
 
 def _resolve_arena_assets_root() -> str:
@@ -268,11 +268,13 @@ class OpenFridgeKitchenSceneCfg(InteractiveSceneCfg):
 class ActionsCfg:
     """Arena ``DroidAbsoluteJointPositionActionsCfg``."""
 
-    arm_action: mdp.JointPositionActionCfg = mdp.JointPositionActionCfg(
-        asset_name="robot",
-        joint_names=["panda_joint.*"],
-        preserve_order=True,
-        use_default_offset=False,
+    arm_action: mdp.CommitAbsoluteJointPositionActionCfg = (
+        mdp.CommitAbsoluteJointPositionActionCfg(
+            asset_name="robot",
+            joint_names=["panda_joint.*"],
+            preserve_order=True,
+            use_default_offset=False,
+        )
     )
     gripper_action: mdp.BinaryJointPositionZeroToOneActionCfg = (
         mdp.BinaryJointPositionZeroToOneActionCfg(

@@ -19,9 +19,6 @@ from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.filter import (
     abs_joint_to_qd_nom,
     apply_filtered_arm_targets,
     shift_cri_filter_obs,
-    proportional_speed_scale,
-    scale_velocity_below_cri,
-    subtract_approach_velocity,
 )
 from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.constants import (
     CRI_OVF_TERM_PENALTY,
@@ -295,246 +292,11 @@ def test_enabled_cri_filter_sends_the_linear_velocity_command():
     assert torch.allclose(masked[1, :7], actions[1, :7])
 
     env._cri_filter_enabled = False
-    same = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    assert same is actions
-
-
-def test_peak_point_keeps_tangential_linear_velocity():
-    """Only the highest-CRI point loses dir · v_lin. Its tangent stays."""
-    qd = torch.tensor([[1.0, 0.5, 0.4, 0.0, 0.0, 0.0, 0.0]])
-    jac = torch.zeros(1, 9, 6, 7)
-    jac[0, 3, 0, 0] = 1.0
-    jac[0, 3, 1, 1] = 1.0
-    jac[0, 0, 0, 2] = 1.0
-    direction = torch.zeros(1, 9, 3)
-    direction[0, 3, 0] = 1.0
-    direction[0, 0, 0] = 1.0
-    cri = torch.zeros(1, 9)
-    cri[0, 3] = 0.9
-    cri[0, 0] = 0.85
-
-    out = subtract_approach_velocity(
-        qd, jac, direction, cri, hard_limit=0.96, point_limit=0.8
-    )
-    assert torch.allclose(out[0, 0], torch.tensor(0.0), atol=1e-5)
-    assert torch.allclose(out[0, 1], torch.tensor(0.5), atol=1e-5)
-    assert torch.allclose(out[0, 2], torch.tensor(0.4), atol=1e-5)
-
-    leaving = qd.clone()
-    leaving[0, 0] = -1.0
-    kept = subtract_approach_velocity(
-        leaving, jac, direction, cri, hard_limit=0.96, point_limit=0.8
-    )
-    assert torch.allclose(kept, leaving)
-
-
-def test_approach_component_is_removed_before_the_hard_limit():
-    """Under a 0.96 peak, only the joint along dir loses its approach speed."""
-    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
-        IsaaclabPickPlaceCubePlateEnv,
-    )
-
-    dt = 1.0 / 15.0
-    actions = torch.zeros(1, 8)
-    actions[0, 0] = 0.12
-    actions[0, 1] = 0.06
-    jac = torch.zeros(1, 8, 6, 7)
-    jac[0, 0, 0, 0] = 1.0
-    direction = torch.zeros(1, 8, 3)
-    direction[0, 0, 0] = 1.0
-    cri = torch.zeros(1, 9)
-    cri[0, 0] = 0.92
-
-    req_norm = torch.linalg.norm(torch.tensor([0.12, 0.06])) / dt
-
-    class _Solver:
-        def run_cri_filter(self, q_in, qd_in):
-            del q_in
-            qd_t = torch.as_tensor(qd_in, dtype=torch.float32)
-            if qd_t.ndim == 1:
-                qd_t = qd_t.unsqueeze(0)
-            ratio = torch.linalg.norm(qd_t[:, :7], dim=-1, keepdim=True) / req_norm
-            if float(ratio[0]) > 0.999:
-                solved = cri.expand(qd_t.shape[0], -1).clone()
-            else:
-                solved = cri * ratio
-            return {
-                "qd_cmd": qd_t.detach().cpu().numpy() * 0.1,
-                "cri_pre": solved,
-                "impact_jacobian": jac,
-                "impact_dir": direction,
-            }
-
-    env = _filter_env(torch.zeros(1, 7), _Solver(), dt)
-    env._cri_limit = 0.96
-    env._cri_filter_target = 0.9
-    env._cri_filter_direction_gain = 1.0
-    env._cri_filter_speed_enabled = False
-    env._cri_filter_strong_cri = 0.95
-    env._cri_filter_strong_target = 0.75
-    out = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    assert torch.allclose(out[0, 0], torch.zeros(1))
-    assert torch.allclose(out[0, 1], torch.tensor(0.06))
-
-    cri[0, 0] = 0.96
-    direction_only = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(
-        env, actions
-    )
-    assert torch.allclose(direction_only[0, 0], torch.zeros(1))
-    assert torch.allclose(direction_only[0, 1], torch.tensor(0.06))
-
-    env._cri_filter_target = 0.92
-    env._cri_filter_direction_gain = 0.8
-    cri[0, 0] = 0.92
-    weighted = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    # At the gate, 80% of the approach delta is applied, so 20% of that joint remains.
-    assert torch.allclose(weighted[0, 0], torch.tensor(0.12 * 0.2))
-    assert torch.allclose(weighted[0, 1], torch.tensor(0.06))
-
-    env._cri_filter_speed_enabled = True
-    cri[0, 0] = 0.96
-    slowed = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    # Approach joint goes to 0, then the tangential joint is scaled by 0.75/0.96.
-    assert torch.allclose(slowed[0, 0], torch.zeros(1))
-    assert torch.allclose(slowed[0, 1], torch.tensor(0.06 * 0.75 / 0.96))
-
-
-def test_request_above_hard_limit_is_scaled_under_it():
-    """A 1.39 request that keeps its tangent is scaled until the solve is under 0.96."""
-    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
-        IsaaclabPickPlaceCubePlateEnv,
-    )
-
-    dt = 1.0 / 15.0
-    actions = torch.zeros(1, 8)
-    actions[0, 0] = 0.12
-    actions[0, 1] = 0.06
-    actions[0, 7] = 0.4
-    jac = torch.zeros(1, 9, 6, 7)
-    jac[0, 0, 0, 0] = 1.0
-    direction = torch.zeros(1, 9, 3)
-    direction[0, 0, 0] = 1.0
-    tangent_qd = 0.06 / dt
-
-    class _Solver:
-        def run_cri_filter(self, q_in, qd_in):
-            del q_in
-            qd_t = torch.as_tensor(qd_in, dtype=torch.float32)
-            if qd_t.ndim == 1:
-                qd_t = qd_t.unsqueeze(0)
-            solved = torch.zeros(qd_t.shape[0], 9)
-            solved[:, 0] = 1.39 * qd_t[:, 1].abs() / tangent_qd
-            return {
-                "qd_cmd": qd_t.detach().cpu().numpy(),
-                "cri_pre": solved,
-                "impact_jacobian": jac,
-                "impact_dir": direction,
-            }
-
-    env = _filter_env(torch.zeros(1, 7), _Solver(), dt)
-    env._cri_filter_target = 0.8
-    env._cri_filter_direction_gain = 0.8
-    env._cri_filter_speed_enabled = False
-    env._cri_penalty_limit = 0.96
-    out = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    assert torch.allclose(out[0, 0], torch.zeros(1), atol=1e-5)
-    kept = float(out[0, 1]) / 0.06
-    assert kept < 0.96 / 1.39
-    assert kept > 0.96 / 1.39 - (1.0 / 32.0)
-    assert torch.allclose(out[0, 7], torch.tensor(0.4))
-    assert env._cri_solve_count > 1
-
-
-def test_scale_velocity_below_cri_keeps_the_largest_safe_scale():
-    qd = torch.tensor([[1.39, 0.0]])
-
-    def cri_peak_of(qd_try):
-        return qd_try[:, 0].abs()
-
-    out = scale_velocity_below_cri(
-        qd, torch.tensor([True]), cri_peak_of, limit=0.96, iters=6
-    )
-    assert float(out[0, 0]) < 0.96
-    assert float(out[0, 0]) > 0.96 - (1.39 / 32.0)
-
-
-def test_proportional_scale_is_one_until_the_limit():
-    peak = torch.tensor([0.5, 0.8, 0.96, 1.39, 2.0])
-    scale = proportional_speed_scale(peak, limit=0.96)
-    assert torch.allclose(scale[:3], torch.ones(3))
-    assert torch.allclose(scale[3], torch.tensor(0.96 / 1.39))
-    assert torch.allclose(scale[4], torch.tensor(0.96 / 2.0))
-
-
-def test_proportional_command_keeps_direction_and_caps_speed():
-    """A 1.39 request is shortened by 0.96/1.39. Both joints share that scale."""
-    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
-        IsaaclabPickPlaceCubePlateEnv,
-    )
-
-    dt = 1.0 / 15.0
-    actions = torch.zeros(1, 8)
-    actions[0, 0] = 0.12
-    actions[0, 1] = 0.06
-    actions[0, 7] = 0.4
-    base = torch.linalg.norm(torch.tensor([0.12, 0.06])) / dt
-
-    class _Solver:
-        def run_cri_filter(self, q_in, qd_in):
-            del q_in
-            qd_t = torch.as_tensor(qd_in, dtype=torch.float32)
-            if qd_t.ndim == 1:
-                qd_t = qd_t.unsqueeze(0)
-            ratio = torch.linalg.norm(qd_t[:, :7], dim=-1) / base
-            solved = torch.zeros(qd_t.shape[0], 9)
-            solved[:, 0] = 1.39 * ratio
-            return {"cri_pre": solved, "qd_cmd": qd_t.detach().cpu().numpy()}
-
-    env = _filter_env(torch.zeros(1, 7), _Solver(), dt)
-    env._cri_filter_proportional = True
-    env._cri_penalty_limit = 0.96
-    out = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    assert torch.allclose(out[0, 0], torch.tensor(0.12 * 0.96 / 1.39))
-    assert torch.allclose(out[0, 1], torch.tensor(0.06 * 0.96 / 1.39))
-    assert torch.allclose(out[0, 7], torch.tensor(0.4))
-    assert env._cri_solve_count == 2
-
-    actions[0, 0] = 0.04
-    mild = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    assert torch.allclose(mild[0, 0], torch.tensor(0.04))
-    assert torch.allclose(mild[0, 1], torch.tensor(0.06))
-
-
-def test_proportional_command_scales_once_more_when_the_resolve_stays_high():
-    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
-        IsaaclabPickPlaceCubePlateEnv,
-    )
-
-    dt = 1.0 / 15.0
-    actions = torch.zeros(1, 8)
-    actions[0, 0] = 0.12
-    actions[0, 7] = 0.2
-
-    class _Solver:
-        def __init__(self):
-            self.calls = 0
-
-        def run_cri_filter(self, q_in, qd_in):
-            del q_in, qd_in
-            self.calls += 1
-            solved = torch.zeros(1, 9)
-            solved[0, 0] = 1.39 if self.calls == 1 else 1.20
-            return {"cri_pre": solved}
-
-    solver = _Solver()
-    env = _filter_env(torch.zeros(1, 7), solver, dt)
-    env._cri_filter_proportional = True
-    env._cri_penalty_limit = 0.96
-    out = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    expected = 0.12 * (0.96 / 1.39) * (0.96 / 1.20)
-    assert torch.allclose(out[0, 0], torch.tensor(expected))
-    assert torch.allclose(out[0, 7], torch.tensor(0.2))
-    assert solver.calls == 2
+    before = env._cri_solve_count
+    clipped = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
+    assert env._cri_solve_count == before
+    assert torch.allclose(clipped[:, 0], torch.full((2,), 2.175 * dt))
+    assert torch.allclose(clipped[:, 3], actions[:, 3])
 
 
 def test_near_handle_row_skips_the_command_filter():
@@ -593,7 +355,7 @@ def test_low_requested_cri_keeps_the_full_speed():
 
 
 def test_cri_filter_keeps_far_target_when_solver_passes_velocity():
-    """A setpoint past the speed limit stays put when the QP does not intervene."""
+    """A request past the speed limit is one clipped step when the QP agrees."""
     from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
         IsaaclabPickPlaceCubePlateEnv,
     )
@@ -612,7 +374,63 @@ def test_cri_filter_keeps_far_target_when_solver_passes_velocity():
 
     env = _filter_env(q, _Solver(), dt)
     out = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
-    assert torch.allclose(out[:, :7], actions[:, :7])
+    assert torch.allclose(out[:, 0], torch.tensor(2.175 * dt))
+    assert torch.allclose(out[:, 1:7], torch.zeros(1, 6))
+
+
+def test_certificate_pose_is_the_next_cri_input():
+    """The next CRI input is q + qd_cmd * dt and qd_cmd, not a later measurement."""
+    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
+        IsaaclabPickPlaceCubePlateEnv,
+    )
+
+    dt = 1.0 / 15.0
+    q = torch.zeros(1, 7)
+    q[0, 1] = 0.2
+    actions = torch.zeros(1, 8)
+    actions[0, 0] = 0.12
+    actions[0, 1] = 0.2
+
+    class _Solver:
+        def run_cri_filter(self, q_in, qd_in):
+            del q_in
+            cmd = qd_in.detach().cpu().numpy().copy()
+            cmd[:, 0] *= 0.5
+            return {"qd_cmd": cmd, "cri_pre": torch.full((qd_in.shape[0], 9), 1.2)}
+
+        def cri_at_motion_state(self, q_in, qd_in):
+            self.q = torch.as_tensor(q_in, dtype=torch.float32).clone()
+            self.qd = torch.as_tensor(qd_in, dtype=torch.float32).clone()
+            cri = torch.zeros(self.q.shape[0], 9)
+            cri[:, 0] = 0.4
+            return cri
+
+    solver = _Solver()
+    env = _filter_env(q, solver, dt)
+    out = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
+    qd = torch.zeros(1, 7)
+    qd[0, 0] = 0.5 * (0.12 / dt)
+    q_next = q + qd * dt
+    assert torch.allclose(out[:, :7], q_next)
+    assert torch.allclose(env._cert_q, q_next)
+    assert torch.allclose(env._cert_qd, qd)
+    assert torch.allclose(solver.q[:, :7], q_next)
+    assert torch.allclose(solver.qd[:, :7], qd)
+    assert torch.allclose(env._cert_cri[:, 0], torch.tensor([0.4]))
+
+    obs = {
+        "states": torch.zeros(1, 8),
+        "joint_vel": torch.ones(1, 7),
+    }
+    IsaaclabPickPlaceCubePlateEnv._stamp_certified_arm(env, obs)
+    assert torch.allclose(obs["states"][:, :7], q_next)
+    assert torch.allclose(obs["joint_vel"], qd)
+    measured = torch.full((1, 7), 9.0)
+    obs["states"][:, :7] = measured
+    obs["joint_vel"] = measured
+    IsaaclabPickPlaceCubePlateEnv._stamp_certified_arm(env, obs)
+    assert torch.allclose(obs["states"][:, :7], q_next)
+    assert torch.allclose(obs["joint_vel"], qd)
 
 
 def test_abs_joint_to_qd_nom_matches_isaaclab():

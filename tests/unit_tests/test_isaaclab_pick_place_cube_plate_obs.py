@@ -21,7 +21,6 @@ from rlinf.envs.action_utils import prepare_actions_for_isaaclab
 from rlinf.envs.isaaclab.tasks.pick_place_cube_plate import wrap_droid_obs
 from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
     build_traj_info,
-    measured_arm_q_qd,
 )
 
 
@@ -238,24 +237,3 @@ def test_build_traj_info_splits_q_and_this_tick_cri():
     assert float(richer["cri_hit"][0]) == 1.0
     assert richer["qd_req"].shape == (1, 7)
     assert torch.allclose(richer["qd_used"], torch.full((1, 7), 0.8))
-
-
-def test_measured_arm_q_qd_uses_obs_joint_vel():
-    """CRI inputs are Isaac observations, not commanded qd_nom."""
-    q = torch.linspace(0.1, 0.7, 7, dtype=torch.float32).unsqueeze(0)
-    qd = torch.linspace(-0.2, 0.4, 7, dtype=torch.float32).unsqueeze(0)
-    obs = {
-        "states": torch.cat([q, torch.ones((1, 1), dtype=torch.float32)], dim=-1),
-        "joint_vel": qd,
-    }
-    q_out, qd_out = measured_arm_q_qd(obs, num_envs=1, device=torch.device("cpu"))
-    assert q_out.shape == (1, 7)
-    assert qd_out.shape == (1, 7)
-    assert torch.allclose(q_out, q)
-    assert torch.allclose(qd_out, qd)
-
-
-def test_measured_arm_q_qd_requires_joint_vel():
-    obs = {"states": torch.zeros((2, 8), dtype=torch.float32)}
-    with pytest.raises(RuntimeError, match="joint_vel"):
-        measured_arm_q_qd(obs, num_envs=2, device=torch.device("cpu"))

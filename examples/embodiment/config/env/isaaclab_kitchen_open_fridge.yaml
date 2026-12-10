@@ -47,11 +47,12 @@ init_params:
   # Isaac Lab init_state.rot is wxyz. +90 deg yaw aims converted DROID cams
   # at the fridge door (+Y). Identity looks along +X, away from the door.
   robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-  sim_dt: 0.0083333333
-  decimation: 8
-  # IsaacLab CRI-F data: one run_cri_filter(q, qd) per env.step from
-  # measured joint_pos / joint_vel (not commanded qd_nom).
-  # OpenPI CRI tokens are previous-tick cri_pre (reset/first obs = 0).
+  # One physics step per command, matching Isaac Lab CRI-F.
+  sim_dt: 0.0666666667
+  decimation: 1
+  # IsaacLab CRI-F: one run_cri_filter per command. The next observation
+  # is the pose written to PhysX, q + qd_cmd * dt and qd_cmd.
+  # OpenPI CRI tokens are that prediction (reset/first obs = 0).
   compute_cri: True
   cri_filter: True
   cri_limit: 0.96
@@ -59,7 +60,7 @@ init_params:
   # False: Isaac resets done envs inside step; RLinf cycle can succeed again.
   # True: hold leftover steps until the next RLinf bootstrap reset.
   hold_after_done: False
-  # False: log CRI only; do not rewrite the plant command with qd_cmd.
+  # False: one clipped velocity step, without the QP. True: send qd_cmd.
   cri_filter_enabled: False
   cri_penalty_weight: -0.02
   cri_penalty_limit: 0.96

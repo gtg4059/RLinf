@@ -12,19 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CRI-F helpers matching IsaacLab ``articulation_data`` CBF-QP filter mode.
+"""CRI-F helpers matching IsaacLab ``apply_cri_filter``.
 
-- One ``run_cri_filter(q, qd_RL)`` per tick; policy CRI is ``cri_pre``.
-- The call also returns ``impact_jacobian`` ``{robot, points, 6, joints}``
-  and ``impact_dir`` ``{robot, points, 3}``.
-- The point with the largest CRI supplies ``J`` and ``dir``. Its approach
-  ``dir · v_lin`` is removed and the tangential velocity at that point stays.
-- The uniform speed scale is off unless ``apply_speed_scale`` is set.
-  At or above the point limit the direction-change vector is applied with
-  weight ``min(1, direction_gain * peak / point_limit)``, so the configured
-  gain is the floor and a higher peak uses more of the cut.
-- A request already at or above the hard limit is scaled, after that cut,
-  until a fresh ``run_cri_filter`` on the same ``q`` reports a peak under it.
+- One ``run_cri_filter(q, qd_RL)`` per tick. The arm command is ``qd_cmd``.
+- The next pose is ``q + qd_cmd * dt`` and the next velocity is ``qd_cmd``.
+- Policy CRI is ``CRI(q + qd_cmd * dt, qd_cmd)`` from ``AtMotionState``.
 - Time-scale ``s`` is not used. ``delta = ||qd_cmd - qd_RL||``.
 """
 
@@ -80,214 +72,6 @@ def clip_arm_velocity(
     return qd.clamp(-lim, lim)
 
 
-def subtract_approach_velocity(
-    qd: torch.Tensor,
-    jacobian: torch.Tensor | np.ndarray | None,
-    direction: torch.Tensor | np.ndarray | None,
-    cri: torch.Tensor | np.ndarray | None,
-    *,
-    hard_limit: float = 0.96,
-    point_limit: float = 0.8,
-    strong_cri: float = 0.92,
-    strong_target: float = 0.0095,
-    apply_speed_scale: bool = False,
-    direction_gain: float = 1.0,
-) -> torch.Tensor:
-    """Remove approach speed. Scale joint speed only when asked.
-
-    That point's linear Jacobian and impact direction give::
-
-        v_lin = impact_jacobian[..., :3, :] @ qd
-        approach = (impact_dir * v_lin).sum(-1)
-        v_lin_tangential = v_lin - approach * impact_dir
-
-    With the speed scale off, a 9-channel peak at or above ``point_limit``
-    applies ``min(1, direction_gain * peak / point_limit)`` of the joint
-    change that removes the highest point's incoming approach. At the limit
-    that weight equals ``direction_gain``; a higher peak uses more, up to the
-    full cut. Tangential speed stays, including a peak already over
-    ``hard_limit``. With the speed scale on, the full cut stays under
-    ``hard_limit`` and, at or above ``strong_cri``, is followed by
-    ``min(1, strong_target / peak)`` on every joint. Motion away from the
-    point keeps its sign. A row under ``point_limit`` keeps ``qd``.
-
-    Args:
-        qd: Requested joint velocity, ``(N, 7)``.
-        jacobian: Per-point spatial Jacobian, ``(N, P, 6, joints)``.
-        direction: Impact direction, ``(N, P, 3)``.
-        cri: Per-point CRI, ``(N, C)``. The row peak uses every channel.
-        hard_limit: Mild-path ceiling. Rows at or above it skip the mild cut.
-        point_limit: The peak point loses its approach at or above this.
-        strong_cri: 9-channel peak where the speed scale also applies.
-        strong_target: CRI the speed scale aims at once ``strong_cri`` is hit.
-        apply_speed_scale: When false, only the approach component is removed.
-        direction_gain: Floor weight of the approach-removal vector at
-            ``point_limit``. A weight of 1 applies the full cut.
-
-    Returns:
-        Joint velocity with that point's incoming approach removed. The
-        uniform speed scale runs only when ``apply_speed_scale`` is set.
-    """
-    out = torch.as_tensor(qd, dtype=torch.float32).clone()
-    if out.ndim == 1:
-        out = out.unsqueeze(0)
-    if jacobian is None or direction is None or cri is None:
-        return out
-    jac = torch.as_tensor(jacobian, dtype=torch.float32, device=out.device)
-    dire = torch.as_tensor(direction, dtype=torch.float32, device=out.device)
-    cri_t = torch.as_tensor(cri, dtype=torch.float32, device=out.device)
-    if jac.ndim == 3:
-        jac = jac.unsqueeze(0)
-    if dire.ndim == 2:
-        dire = dire.unsqueeze(0)
-    if cri_t.ndim == 1:
-        cri_t = cri_t.unsqueeze(0)
-    if jac.ndim != 4 or jac.shape[-2] < 3 or dire.shape[-1] < 3:
-        return out
-    n = out.shape[0]
-    if int(cri_t.shape[0]) == 1 and n > 1:
-        cri_t = cri_t.expand(n, -1)
-    if int(jac.shape[0]) == 1 and n > 1:
-        jac = jac.expand(n, -1, -1, -1)
-    elif int(jac.shape[0]) < n:
-        n = int(jac.shape[0])
-    if int(dire.shape[0]) == 1 and n > 1:
-        dire = dire.expand(n, -1, -1)
-    elif int(dire.shape[0]) < n:
-        n = int(dire.shape[0])
-    if int(cri_t.shape[0]) < n:
-        n = int(cri_t.shape[0])
-    points = min(int(jac.shape[1]), int(dire.shape[1]), int(cri_t.shape[-1]))
-    joints = min(int(out.shape[-1]), int(jac.shape[-1]))
-    if n == 0 or points == 0 or joints == 0:
-        return out
-    peak = cri_t[:n].amax(dim=-1)
-    speed_on = bool(apply_speed_scale)
-    if speed_on:
-        strong = peak >= float(strong_cri)
-        mild = (peak < float(hard_limit)) & ~strong
-        if not bool((strong | mild).any()):
-            return out
-    else:
-        strong = torch.zeros(n, dtype=torch.bool, device=out.device)
-        mild = torch.ones(n, dtype=torch.bool, device=out.device)
-    point_cri = cri_t[:n, :points]
-    peak_idx = point_cri.argmax(dim=-1)
-    batch = torch.arange(n, device=out.device)
-    j_lin = jac[:n, :points, :3, :joints]
-    impact_dir = dire[:n, :points, :3][batch, peak_idx]
-    impact_dir = impact_dir / impact_dir.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    qd_j = out[:n, :joints]
-    # v_lin = impact_jacobian[..., :3, :] @ qd
-    # approach = (impact_dir * v_lin).sum(-1)
-    # v_lin_tangential = v_lin - approach * impact_dir
-    v_lin = torch.matmul(j_lin[batch, peak_idx], qd_j.unsqueeze(-1))
-    approach = (impact_dir * v_lin.squeeze(-1)).sum(-1, keepdim=True)
-    v_lin_tangential = v_lin.squeeze(-1) - approach * impact_dir
-    entering = approach.squeeze(-1) > 0.0
-    finite = torch.isfinite(v_lin_tangential).all(dim=-1)
-    point_hot = point_cri[batch, peak_idx] >= float(point_limit)
-    if not speed_on:
-        # The 9-channel peak is the direction gate. Speed scaling stays off.
-        point_hot = peak >= float(point_limit)
-    drop_approach = (strong | (mild & point_hot)) & entering & finite
-    delta_v = (v_lin_tangential - v_lin.squeeze(-1)).unsqueeze(-1)
-    delta_v = torch.where(
-        drop_approach.view(n, 1, 1), delta_v, torch.zeros_like(delta_v)
-    )
-    dq = torch.matmul(torch.linalg.pinv(j_lin[batch, peak_idx]), delta_v).squeeze(-1)
-    if speed_on:
-        qd_new = qd_j + dq
-    else:
-        # At point_limit the weight is direction_gain. Above it the weight rises to 1.
-        gain = (
-            float(direction_gain) * peak / max(float(point_limit), 1e-6)
-        ).clamp(max=1.0)
-        qd_new = qd_j + dq * gain.unsqueeze(-1)
-    if speed_on:
-        speed_scale = (float(strong_target) / peak.clamp_min(1e-6)).clamp(max=1.0)
-        qd_new = torch.where(
-            strong.unsqueeze(-1), qd_new * speed_scale.unsqueeze(-1), qd_new
-        )
-    lim = torch.as_tensor(DEFAULT_ARM_QD_LIMIT, device=out.device, dtype=out.dtype)
-    qd_new = qd_new.clamp(-lim[:joints], lim[:joints])
-    use = drop_approach | strong
-    out[:n, :joints] = torch.where(use.unsqueeze(-1), qd_new, qd_j)
-    return out
-
-
-def proportional_speed_scale(
-    peak: torch.Tensor,
-    limit: float = 0.96,
-) -> torch.Tensor:
-    """Speed multiplier that lands a linear CRI reading on ``limit``.
-
-    A peak at or below ``limit`` keeps scale 1. A higher peak keeps
-    ``limit / peak`` of the joint velocity, so the removed fraction is
-    ``(peak - limit) / peak``.
-
-    Args:
-        peak: Network CRI peak, shape ``(N,)``.
-        limit: Command peak the scale aims at.
-
-    Returns:
-        Per-row scale, shape ``(N,)``.
-    """
-    scale = torch.ones_like(peak, dtype=torch.float32)
-    hot = peak > float(limit)
-    shrunk = float(limit) / peak.clamp_min(1e-6)
-    return torch.where(hot, shrunk.to(dtype=scale.dtype), scale)
-
-
-def scale_velocity_below_cri(
-    qd: torch.Tensor,
-    over: torch.Tensor,
-    cri_peak_of: Any,
-    *,
-    limit: float = 0.96,
-    iters: int = 6,
-) -> torch.Tensor:
-    """Shrink commands whose CRI is still at or above ``limit``.
-
-    ``cri_peak_of(qd)`` returns the 9-point peak of that joint velocity.
-    ``over`` marks rows whose unfiltered request already reached ``limit``.
-    A row whose current command is already under the limit is kept. The
-    other rows take the largest scale the callback reported under the
-    limit. If every probe stays at or above it, that row is sent at zero
-    speed.
-
-    Args:
-        qd: Direction-filtered joint velocity, shape ``(N, joints)``.
-        over: True on rows that need the hard-limit check, shape ``(N,)``.
-        cri_peak_of: Maps a velocity batch to a peak of shape ``(N,)``.
-        limit: Command peak must land strictly under this.
-        iters: Binary-search steps. Six steps resolve the scale to 1/64.
-
-    Returns:
-        Velocity of shape ``(N, joints)``.
-    """
-    if qd.numel() == 0 or not bool(over.any()):
-        return qd
-    peak = cri_peak_of(qd)
-    still = over.reshape(-1)[: qd.shape[0]] & (peak >= float(limit))
-    if not bool(still.any()):
-        return qd
-    lo = torch.zeros(qd.shape[0], device=qd.device, dtype=qd.dtype)
-    hi = torch.ones_like(lo)
-    best = torch.zeros_like(lo)
-    for _ in range(int(iters)):
-        mid = (lo + hi) * 0.5
-        trial = qd.clone()
-        trial[still] = qd[still] * mid[still].unsqueeze(-1)
-        probed = cri_peak_of(trial)
-        ok = still & (probed < float(limit))
-        best = torch.where(ok, mid, best)
-        lo = torch.where(ok, mid, lo)
-        hi = torch.where(still & ~ok, mid, hi)
-    scaled = qd * best.unsqueeze(-1)
-    return torch.where(still.unsqueeze(-1), scaled, qd)
-
-
 def joint_command_changed(
     qd_req: torch.Tensor,
     qd_cmd: torch.Tensor,
@@ -295,16 +79,11 @@ def joint_command_changed(
     rel_tol: float = 1e-3,
     abs_tol: float = 1e-4,
 ) -> torch.Tensor:
-    """True for joints the approach removal moved.
-
-    The correction realizes ``v_lin - (dir · v_lin) dir`` at the highest-CRI
-    point, so the reduced quantity is that point's approach speed. A joint
-    the correction leaves on the request stays at the absolute target when
-    no joint on the row moves.
+    """True where ``qd_cmd`` differs from the clipped request.
 
     Args:
         qd_req: Clipped requested arm velocity, ``(N, 7)``.
-        qd_cmd: Joint velocity after the approach removal, same shape.
+        qd_cmd: Joint velocity returned by ``run_cri_filter``, same shape.
         rel_tol: Relative change that counts as a moved joint.
         abs_tol: Absolute change that counts as a moved joint.
 

@@ -130,10 +130,14 @@ def main() -> int:
         if not msg or msg.get("op") == "stop":
             return 0
         op = msg.get("op")
-        if op not in ("compute", "run_cri_filter"):
+        if op not in ("compute", "run_cri_filter", "cri_at_motion_state"):
             _send({"error": f"unknown op {op}"})
             continue
         try:
+            if op == "cri_at_motion_state":
+                cri = solver.cri_at_motion_state(msg["q"], msg["qd"])
+                _send({"cri": np.asarray(cri, dtype=np.float32)})
+                continue
             if op == "run_cri_filter":
                 result = solver.run_cri_filter(msg["q"], msg["qd"])
                 _send(

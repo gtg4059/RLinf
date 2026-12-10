@@ -280,6 +280,54 @@ def _preload_native_libs(lib_dirs: list[Path]) -> None:
         )
 
 
+def _pick_sfd_lib_dir(root: Path) -> Path:
+    """Directory that contains ``sfd_coreservice*.so``.
+
+    ``root`` may be that directory, an analysis tree, or ``lib/``.
+    """
+    root = root.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"CRI native lib root is not a directory: {root}")
+    if any(root.glob("sfd_coreservice*.so")):
+        return root
+    lib = root / "lib" if (root / "lib").is_dir() else root
+    py = f"{sys.version_info.major}.{sys.version_info.minor}"
+    for name in (f"{py}-cu128", py):
+        candidate = lib / name
+        if candidate.is_dir() and any(candidate.glob("sfd_coreservice*.so")):
+            return candidate
+    if any(lib.glob("sfd_coreservice*.so")):
+        return lib
+    raise FileNotFoundError(
+        f"sfd_coreservice*.so not found under {root}. "
+        "Point cri_native_lib_root at the Isaac Lab articulation tree."
+    )
+
+
+_ISAACLAB_ARTICULATION_CANDIDATES = (
+    Path("/home/safetics/IsaacLab/source/isaaclab/isaaclab/assets/articulation"),
+    Path("/opt/envs/isaaclab/source/isaaclab/isaaclab/assets/articulation"),
+)
+
+
+def _activate_native_lib(native_lib_dir: str | Path | None) -> None:
+    """Load Isaac Lab's ``sfd_coreservice`` while analysis JSON stays put."""
+    if not native_lib_dir:
+        return
+    requested = Path(native_lib_dir).expanduser()
+    root = requested if requested.is_dir() else None
+    if root is None:
+        root = next(
+            (cand for cand in _ISAACLAB_ARTICULATION_CANDIDATES if cand.is_dir()),
+            None,
+        )
+    if root is None:
+        raise FileNotFoundError(
+            f"CRI native lib root is not a directory: {requested}"
+        )
+    os.environ["SFD_CUDACRI_LIB_DIR"] = str(_pick_sfd_lib_dir(root))
+
+
 def _bootstrap_sfd_coreservice(analysis_dir: Path):
     """Import ``sfd_coreservice`` without pulling IsaacLab / Omniverse packages."""
     lib_dir = _resolve_bundled_lib_dir(analysis_dir)
@@ -676,6 +724,10 @@ class _CriSubprocessClient:
         reply = self._call({"op": "compute", "q": q, "qd": qd})
         return np.asarray(reply["cri"], dtype=np.float32)
 
+    def cri_at_motion_state(self, q: np.ndarray, qd: np.ndarray) -> np.ndarray:
+        reply = self._call({"op": "cri_at_motion_state", "q": q, "qd": qd})
+        return np.asarray(reply["cri"], dtype=np.float32)
+
     def run_cri_filter(self, q: np.ndarray, qd: np.ndarray) -> dict[str, Any]:
         reply = self._call({"op": "run_cri_filter", "q": q, "qd": qd})
         return {
@@ -768,6 +820,7 @@ class CriSolver:
         cri_limit: float = CRI_FILTER_LIMIT,
         cbf_alpha: float = CBF_ALPHA,
         filter_enabled: bool = True,
+        native_lib_dir: str | Path | None = None,
     ) -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("CriSolver requires CUDA (sfd_coreservice GPU path).")
@@ -783,7 +836,9 @@ class CriSolver:
         self._cri_limit = float(cri_limit) if cri_limit > 0.0 else CRI_FILTER_LIMIT
         self._cbf_alpha = float(cbf_alpha) if cbf_alpha > 0.0 else CBF_ALPHA
         self._filter_enabled = bool(filter_enabled)
+        self._native_lib_dir = None if native_lib_dir is None else str(native_lib_dir)
         self._approach_limit = self._cri_limit * (1.0 - self._cbf_alpha)
+        _activate_native_lib(self._native_lib_dir)
         self._remote: _CriSubprocessClient | None = None
         self._solver = None
 
@@ -805,6 +860,7 @@ class CriSolver:
                     "cri_limit": self._cri_limit,
                     "cbf_alpha": self._cbf_alpha,
                     "filter_enabled": self._filter_enabled,
+                    "native_lib_dir": self._native_lib_dir,
                 }
             )
             return
@@ -933,6 +989,46 @@ class CriSolver:
             return arr
         return arr[:batch]
 
+    def cri_at_motion_state(
+        self,
+        q: np.ndarray | torch.Tensor,
+        qd: np.ndarray | torch.Tensor,
+    ) -> np.ndarray:
+        """``CRI(q, qd)`` from ``RunSolver_CUDA_CRI_AtMotionState``. No CBF QP."""
+        self._require_cri_filter_api()
+        if self._remote is not None:
+            q_np = np.asarray(
+                q.detach().cpu() if isinstance(q, torch.Tensor) else q, dtype=np.float64
+            )
+            qd_np = np.asarray(
+                qd.detach().cpu() if isinstance(qd, torch.Tensor) else qd, dtype=np.float64
+            )
+            return self._remote.cri_at_motion_state(q_np, qd_np)
+        cri = self._at_motion_state(q, qd, return_torch=False)
+        return np.asarray(cri, dtype=np.float32)
+
+    def _at_motion_state(
+        self,
+        q: np.ndarray | torch.Tensor,
+        qd: np.ndarray | torch.Tensor,
+        *,
+        return_torch: bool,
+    ) -> np.ndarray | torch.Tensor:
+        q_in, qd_in, batch = self._pad_batch(q, qd)
+        qd_t = qd_in[:batch]
+        cri_gpu = self._solver.RunSolver_CUDA_CRI_AtMotionState(
+            q_in.contiguous(), qd_in.contiguous()
+        )
+        torch.cuda.synchronize(self.device)
+        if cri_gpu is None:
+            raise RuntimeError("CRI solver returned None")
+        cri = self._fit_cri_width(cri_gpu, batch)
+        cri = clamp_cri(cri.float())
+        cri = apply_cri_zero_vel_filter(cri, qd_t, eps=self.zero_vel_eps)
+        if return_torch:
+            return cri
+        return cri.detach().cpu().numpy().astype(np.float32, copy=False)
+
     def compute(
         self,
         q: np.ndarray | torch.Tensor,
@@ -959,20 +1055,7 @@ class CriSolver:
                 return torch.as_tensor(cri_np, device=self.device, dtype=torch.float32)
             return cri_np
 
-        q_in, qd_in, batch = self._pad_batch(q, qd)
-        qd_t = qd_in[:batch]
-        cri_gpu = self._solver.RunSolver_CUDA_CRI_AtMotionState(q_in.contiguous(), qd_in.contiguous())
-        torch.cuda.synchronize(self.device)
-        if cri_gpu is None:
-            raise RuntimeError("CRI solver returned None")
-
-        cri = self._fit_cri_width(cri_gpu, batch)
-        cri = clamp_cri(cri.float())
-        cri = apply_cri_zero_vel_filter(cri, qd_t, eps=self.zero_vel_eps)
-
-        if return_torch:
-            return cri
-        return cri.detach().cpu().numpy().astype(np.float32, copy=False)
+        return self._at_motion_state(q, qd, return_torch=return_torch)
 
     def _passthrough_cri_filter(
         self, qd: np.ndarray | torch.Tensor, batch: int

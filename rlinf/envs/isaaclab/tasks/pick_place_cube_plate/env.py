@@ -225,43 +225,6 @@ def wrap_droid_obs(
     return env_obs
 
 
-def measured_arm_q_qd(
-    obs: dict[str, Any],
-    *,
-    num_envs: int,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """IsaacLab measured arm ``(q, qd)`` for CRI.
-
-    ``q`` is observed joint positions (``states[..., :7]``).
-    ``qd`` is Isaac ``robot.data.joint_vel`` exposed as policy ``joint_vel``.
-    """
-    states = obs.get("states")
-    if states is None:
-        raise RuntimeError("CRI needs observed joint positions in obs['states']")
-    q = torch.as_tensor(states, device=device, dtype=torch.float32)
-    if q.dim() == 1:
-        q = q.unsqueeze(0)
-    q = q[:num_envs, :7]
-    if q.shape[-1] != 7:
-        raise RuntimeError(f"CRI needs 7 arm joints in states, got shape {tuple(q.shape)}")
-    qd = obs.get("joint_vel")
-    if qd is None:
-        raise RuntimeError(
-            "CRI needs IsaacLab measured joint_vel in obs. "
-            "Policy ObservationsCfg must include arm_joint_vel."
-        )
-    qd_t = torch.as_tensor(qd, device=device, dtype=torch.float32)
-    if qd_t.dim() == 1:
-        qd_t = qd_t.unsqueeze(0)
-    qd_t = qd_t[:num_envs, :7]
-    if qd_t.shape != q.shape:
-        raise RuntimeError(
-            f"CRI q/qd shape mismatch: q={tuple(q.shape)} qd={tuple(qd_t.shape)}"
-        )
-    return q, qd_t
-
-
 def _as_traj_tensor(value: Any) -> torch.Tensor:
     tensor = torch.as_tensor(value, dtype=torch.float32)
     if tensor.dim() == 0:
@@ -390,41 +353,21 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         self._gripper_keys = tuple(
             init_params.get("gripper_keys", _DEFAULT_GRIPPER_KEYS)
         )
-        # Measured CRI is one run_cri_filter after the step, stored for the
-        # next observation. When cri_filter_enabled is set, a solve before
-        # the step reads J and dir. The live command drops dir · v_lin of
-        # the highest-CRI point once the 9-point peak is at or above
-        # cri_filter_target. The direction-change weight is
-        # min(1, cri_filter_direction_gain * peak / cri_filter_target).
-        # A request at or above cri_penalty_limit is scaled until a second
-        # solve on that command is strictly under the limit.
-        # cri_filter_proportional instead keeps the requested joint-velocity
-        # direction and multiplies its length by cri_penalty_limit / peak
-        # once the network peak exceeds that limit. One re-solve follows,
-        # and a still-high peak is scaled once more.
-        # cri_filter_speed_enabled also scales the arm toward
-        # cri_filter_strong_target once the peak reaches cri_filter_strong_cri.
+        # One run_cri_filter per command. The arm target is q + qd_cmd * dt.
+        # The next observation's arm pose, joint velocity, and CRI are that
+        # same prediction. Reset and the first observation stay at CRI 0.
         self._compute_cri = bool(init_params.get("compute_cri", True))
         self._cri_filter = bool(init_params.get("cri_filter", True))
         self._cri_limit = float(init_params.get("cri_limit", 0.96))
         self._cbf_alpha = float(init_params.get("cbf_alpha", 0.02))
         self._cri_filter_enabled = bool(init_params.get("cri_filter_enabled", False))
-        self._cri_filter_target = float(init_params.get("cri_filter_target", 0.8))
-        self._cri_filter_direction_gain = float(
-            init_params.get("cri_filter_direction_gain", 0.8)
-        )
-        self._cri_filter_speed_enabled = bool(
-            init_params.get("cri_filter_speed_enabled", False)
-        )
-        self._cri_filter_proportional = bool(
-            init_params.get("cri_filter_proportional", False)
-        )
-        self._cri_filter_strong_cri = float(
-            init_params.get("cri_filter_strong_cri", 0.92)
-        )
-        self._cri_filter_strong_target = float(
-            init_params.get("cri_filter_strong_target", 0.0095)
-        )
+        native_lib = init_params.get("cri_native_lib_root", None)
+        self._cri_native_lib_root = None if native_lib in (None, "") else str(native_lib)
+        self._cert_q = None
+        self._cert_qd = None
+        self._cert_rows = None
+        self._cert_cri = None
+        self._cert_cri_request = None
         self._cri_penalty_weight = float(init_params.get("cri_penalty_weight", -0.02))
         # One charge on each spawn rewind. Hard mode still zeros the dense
         # barrier above; this cost stays.
@@ -899,17 +842,15 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         if self._cri_solver is None:
             from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri import CriSolver
 
-            # cri_pre is the forward CRI of the velocity passed in.
-            # J and dir come back with it. The plant command then removes
-            # dir · v_lin of the highest-CRI point while the 9-channel peak
-            # is under 0.96.
+            # cri_limit is the QP barrier. The plant command is qd_cmd.
             self._cri_solver = CriSolver(
                 batch_size=max(int(self.num_envs), 1),
                 device=self.device,
                 cri_filter=True,
-                cri_limit=float(getattr(self, "_cri_filter_target", 0.8)),
+                cri_limit=float(self._cri_limit),
                 cbf_alpha=self._cbf_alpha,
                 filter_enabled=self._cri_filter_enabled,
+                native_lib_dir=self._cri_native_lib_root,
             )
         return self._cri_solver
 
@@ -1032,110 +973,22 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         """
         return torch.zeros(int(n), dtype=torch.bool, device=device)
 
-    def _scale_over_limit_command(self, q, qd, cri_pre, mask):
-        """Scale a command whose request CRI is at or above the reset line.
-
-        The direction edit has already run. Rows under the line are kept.
-        Rows at or above it are scaled until a new solve on the same ``q``
-        reports a peak strictly under ``cri_penalty_limit``.
-        """
-        from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.filter import (
-            scale_velocity_below_cri,
-        )
-
-        limit = float(getattr(self, "_cri_penalty_limit", 0.96))
-        cri_t = torch.as_tensor(cri_pre, device=qd.device, dtype=torch.float32)
-        if cri_t.dim() == 1:
-            cri_t = cri_t.unsqueeze(0)
-        n = int(qd.shape[0])
-        peak = cri_t[:n].amax(dim=-1)
-        over = peak >= limit
-        rows = mask.reshape(-1)[:n]
-        over = over & rows.to(device=over.device)
-        if not bool(over.any()):
-            return qd
-
-        def cri_peak_of(qd_try: torch.Tensor) -> torch.Tensor:
-            result = self._get_cri_solver().run_cri_filter(q, qd_try)
-            self._cri_solve_count += 1
-            solved = result.get("cri_pre") if isinstance(result, dict) else None
-            if solved is None:
-                return torch.full((qd_try.shape[0],), limit, device=qd_try.device)
-            solved_t = torch.as_tensor(
-                solved, device=qd_try.device, dtype=torch.float32
-            )
-            if solved_t.dim() == 1:
-                solved_t = solved_t.unsqueeze(0)
-            return solved_t[: qd_try.shape[0]].amax(dim=-1)
-
-        return scale_velocity_below_cri(qd, over, cri_peak_of, limit=limit)
-
-    def _scale_proportional_command(self, q, qd, cri_pre, mask):
-        """Shrink speed by ``limit / peak`` when the network peak exceeds it.
-
-        The joint-velocity direction stays the request. A peak at or below
-        the limit, including the band from ``cri_filter_target`` up to the
-        limit, is unchanged. After the first scale, one re-solve runs. If
-        that peak is still at or above the limit, ``limit / peak`` is
-        applied once more.
-        """
-        from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.filter import (
-            proportional_speed_scale,
-        )
-
-        limit = float(getattr(self, "_cri_penalty_limit", 0.96))
-        cri_t = torch.as_tensor(cri_pre, device=qd.device, dtype=torch.float32)
-        if cri_t.dim() == 1:
-            cri_t = cri_t.unsqueeze(0)
-        n = int(qd.shape[0])
-        peak = cri_t[:n].amax(dim=-1)
-        rows = mask.reshape(-1)[:n].to(device=peak.device)
-        over = (peak > limit) & rows
-        if not bool(over.any()):
-            return qd
-        qd_scaled = qd * proportional_speed_scale(peak, limit).unsqueeze(-1)
-        qd_scaled = torch.where(over.unsqueeze(-1), qd_scaled, qd)
-        result = self._get_cri_solver().run_cri_filter(q, qd_scaled)
-        self._cri_solve_count += 1
-        solved = result.get("cri_pre") if isinstance(result, dict) else None
-        if solved is None:
-            return qd_scaled
-        solved_t = torch.as_tensor(solved, device=qd.device, dtype=torch.float32)
-        if solved_t.dim() == 1:
-            solved_t = solved_t.unsqueeze(0)
-        peak2 = solved_t[:n].amax(dim=-1)
-        still = over & (peak2 >= limit)
-        if not bool(still.any()):
-            return qd_scaled
-        again = proportional_speed_scale(peak2, limit).unsqueeze(-1)
-        return torch.where(still.unsqueeze(-1), qd_scaled * again, qd_scaled)
-
     def _apply_enabled_cri_filter(self, actions, row_mask=None):
-        """Remove ``dir · v_lin`` of the highest-CRI point before 0.96.
+        """Send one constant-velocity step. The filter writes ``qd_cmd``.
 
-        The policy proposes an absolute joint target. The speed sent to the
-        solver is ``(q_tgt - q) / dt`` clipped to the Panda velocity limit.
-        The library returns each point's linear Jacobian and impact direction.
-        The point with the largest CRI supplies ``J`` and ``dir``:
-
-            v_lin = J[..., :3, :] @ qd
-            approach = (dir * v_lin).sum(-1)
-            v_lin_tangential = v_lin - approach * dir
-
-        A 9-point peak at or above ``cri_filter_target`` applies
-        ``min(1, cri_filter_direction_gain * peak / cri_filter_target)`` of
-        the approach removal. A request at or above ``cri_penalty_limit`` is
-        then scaled until ``run_cri_filter`` on that command reports a peak
-        strictly under the limit. The uniform speed scale runs only when
-        ``cri_filter_speed_enabled`` is set: at or above
-        ``cri_filter_strong_cri`` the remaining joint speed is then
-        multiplied by ``min(1, cri_filter_strong_target / peak)``. The
-        gripper channel stays as written. A gripper within the handle
-        distance skips this rewrite. Hold rows are left alone.
+        ``q`` is the pose committed on the previous step. The request is
+        ``clip((q_tgt - q) / dt)``. With the filter on, ``run_cri_filter``
+        replaces that velocity with ``qd_cmd``. The arm target is
+        ``q + qd_sent * dt``. Rows near the handle, and a filter that is
+        off, keep the clipped request. The gripper channel stays as written.
         """
+        self._cert_q = None
+        self._cert_qd = None
+        self._cert_rows = None
+        self._cert_cri = None
+        self._cert_cri_request = None
         if (
-            not self._cri_filter_enabled
-            or not self._compute_cri
+            not self._compute_cri
             or actions is None
             or self._last_q is None
         ):
@@ -1144,8 +997,6 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             abs_joint_to_qd_nom,
             apply_filtered_arm_targets,
             clip_arm_velocity,
-            joint_command_changed,
-            subtract_approach_velocity,
         )
 
         act = torch.as_tensor(actions, device=self.device, dtype=torch.float32)
@@ -1163,91 +1014,99 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             if int(mask.numel()) < n:
                 return actions
             mask = mask[:n]
-        suppress = getattr(self, "_cri_filter_suppressed", None)
-        if callable(suppress):
-            near_handle = suppress(n, act.device)
-            mask = mask & ~near_handle.reshape(-1)[:n]
         if not bool(mask.any()):
             return actions
         qd_nom = abs_joint_to_qd_nom(act[:n, :7], q[:n], self._cri_step_dt)
         qd_req = clip_arm_velocity(qd_nom, self._arm_qd_limit())
-        result = self._get_cri_solver().run_cri_filter(q[:n], qd_req)
-        self._cri_solve_count += 1
-        cri_pre = result.get("cri_pre") if isinstance(result, dict) else None
-        jac = result.get("impact_jacobian") if isinstance(result, dict) else None
-        dire = result.get("impact_dir") if isinstance(result, dict) else None
-        proportional = bool(getattr(self, "_cri_filter_proportional", False))
-        if proportional and cri_pre is not None:
-            qd_lib = IsaaclabPickPlaceCubePlateEnv._scale_proportional_command(
-                self, q[:n], qd_req[:, :7], cri_pre, mask
-            )
-        elif jac is not None and dire is not None and cri_pre is not None:
-            # 속도 배율은 cri_filter_speed_enabled 일 때만 곱한다.
-            # 9점 최댓값이 cri_filter_target 이상이면 방향 수정 벡터를
-            # min(1, direction_gain * peak / target) 만큼 반영한다.
-            qd_lib = subtract_approach_velocity(
-                qd_req[:, :7],
-                jac,
-                dire,
-                cri_pre,
-                hard_limit=float(getattr(self, "_cri_limit", 0.96)),
-                point_limit=float(getattr(self, "_cri_filter_target", 0.8)),
-                strong_cri=float(getattr(self, "_cri_filter_strong_cri", 0.92)),
-                strong_target=float(getattr(self, "_cri_filter_strong_target", 0.0095)),
-                apply_speed_scale=bool(
-                    getattr(self, "_cri_filter_speed_enabled", False)
-                ),
-                direction_gain=float(getattr(self, "_cri_filter_direction_gain", 0.8)),
-            )
+        suppress = getattr(self, "_cri_filter_suppressed", None)
+        if callable(suppress):
+            near = suppress(n, act.device).reshape(-1)[:n]
+            solve_rows = mask & ~near
         else:
+            solve_rows = mask
+        qd_sent = qd_req[:, :7].clone()
+        cri_req = None
+        if self._cri_filter_enabled and bool(solve_rows.any()):
+            result = self._get_cri_solver().run_cri_filter(q[:n], qd_req)
+            self._cri_solve_count += 1
             qd_lib = result.get("qd_cmd") if isinstance(result, dict) else None
             if qd_lib is None:
-                qd_lib = qd_req[:, :7]
+                qd_lib = qd_sent
             else:
                 qd_lib = torch.as_tensor(qd_lib, device=act.device, dtype=torch.float32)
                 if qd_lib.ndim == 1:
                     qd_lib = qd_lib.unsqueeze(0)
                 qd_lib = qd_lib[:n, :7]
-        qd_lib = torch.as_tensor(qd_lib, device=act.device, dtype=torch.float32)
-        if qd_lib.ndim == 1:
-            qd_lib = qd_lib.unsqueeze(0)
-        qd_lib = qd_lib[:n, :7]
-        if (
-            not proportional
-            and jac is not None
-            and dire is not None
-            and cri_pre is not None
-        ):
-            qd_lib = IsaaclabPickPlaceCubePlateEnv._scale_over_limit_command(
-                self, q[:n], qd_lib, cri_pre, mask
-            )
-        changed = joint_command_changed(qd_req[:, :7], qd_lib)
-        # dir · v_lin depends on the whole qd. Once the approach removal
-        # moves any joint, the plant tracks that full command.
-        row_hit = changed.any(dim=-1) & mask
-        qd_used = torch.where(row_hit.unsqueeze(-1), qd_lib, qd_req[:, :7])
-        IsaaclabPickPlaceCubePlateEnv._note_filter_speed(
-            self, qd_req[:, :7], qd_used, mask
-        )
+            qd_sent = torch.where(solve_rows.unsqueeze(-1), qd_lib, qd_sent)
+            cri_pre = result.get("cri_pre") if isinstance(result, dict) else None
+            if cri_pre is not None:
+                cri_req = torch.as_tensor(cri_pre, device=act.device, dtype=torch.float32)
+                if cri_req.dim() == 1:
+                    cri_req = cri_req.unsqueeze(0)
+                cri_req = cri_req[:n].detach()
         filtered = apply_filtered_arm_targets(
-            act[:n], q[:n], qd_lib, self._cri_step_dt
+            act[:n], q[:n], qd_sent, self._cri_step_dt
         )
         merged = act.clone()
-        arm = merged[:n, :7]
-        merged[:n, :7] = torch.where(row_hit.unsqueeze(-1), filtered[:, :7], arm)
-        filtered = merged
+        merged[:n, :7] = torch.where(mask.unsqueeze(-1), filtered[:, :7], merged[:n, :7])
+        IsaaclabPickPlaceCubePlateEnv._note_filter_speed(
+            self, qd_req[:, :7], qd_sent, mask
+        )
         self._traj_qd_req = qd_req[:, :7].detach()
-        self._traj_qd_used = qd_used.detach()
-        if cri_pre is not None:
-            cri_req = torch.as_tensor(cri_pre, device=act.device, dtype=torch.float32)
-            if cri_req.dim() == 1:
-                cri_req = cri_req.unsqueeze(0)
-            self._traj_cri_request = cri_req[:n].detach()
+        self._traj_qd_used = qd_sent.detach()
+        if cri_req is not None:
+            self._traj_cri_request = cri_req
+            self._cert_cri_request = cri_req
+        q_next = q[:n] + qd_sent * float(self._cri_step_dt)
+        self._cert_q = q_next.detach()
+        self._cert_qd = qd_sent.detach()
+        self._cert_rows = mask.detach()
+        forward = getattr(self._get_cri_solver(), "cri_at_motion_state", None)
+        if callable(forward):
+            sent = forward(q_next, qd_sent)
+            cri_sent = torch.as_tensor(sent, device=act.device, dtype=torch.float32)
+            if cri_sent.dim() == 1:
+                cri_sent = cri_sent.unsqueeze(0)
+            self._cert_cri = cri_sent[:n].detach()
         if squeeze:
-            filtered = filtered.squeeze(0)
+            merged = merged.squeeze(0)
         if torch.is_tensor(actions):
-            return filtered.to(dtype=actions.dtype)
-        return filtered
+            return merged.to(dtype=actions.dtype)
+        return merged
+
+    def _stamp_certified_arm(self, obs, skip_ids=None) -> None:
+        """Write the committed arm pose into the policy observation."""
+        q = getattr(self, "_cert_q", None)
+        qd = getattr(self, "_cert_qd", None)
+        rows = getattr(self, "_cert_rows", None)
+        if q is None or qd is None or rows is None or not isinstance(obs, dict):
+            return
+        states = obs.get("states")
+        if states is None:
+            return
+        keep = rows.to(device=states.device).reshape(-1)
+        if skip_ids is not None:
+            skip = torch.as_tensor(skip_ids, device=states.device).reshape(-1)
+            if int(skip.numel()) > 0:
+                keep = keep.clone()
+                keep[skip[skip < keep.shape[0]]] = False
+        n = min(int(states.shape[0]), int(q.shape[0]), int(keep.shape[0]))
+        if n == 0 or not bool(keep[:n].any()):
+            return
+        states = states.clone()
+        q_w = q[:n].to(device=states.device, dtype=states.dtype)
+        states[:n, :7] = torch.where(keep[:n].unsqueeze(-1), q_w, states[:n, :7])
+        obs["states"] = states
+        vel = obs.get("joint_vel")
+        qd_w = qd[:n].to(device=states.device, dtype=torch.float32)
+        if vel is None:
+            full = torch.zeros(states.shape[0], 7, device=states.device, dtype=torch.float32)
+        else:
+            full = torch.as_tensor(vel, device=states.device, dtype=torch.float32).clone()
+            if full.ndim == 1:
+                full = full.unsqueeze(0)
+        full[:n, :7] = torch.where(keep[:n].unsqueeze(-1), qd_w, full[:n, :7])
+        obs["joint_vel"] = full
 
     def _note_filter_speed(self, qd_req, qd_used, live) -> None:
         """Accumulate requested and sent joint speed for the eval metric."""
@@ -1282,18 +1141,27 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             "filter_keep": self._filter_keep_sum / denom,
         }
 
-    def _solve_cri_from_obs(self, obs: dict[str, Any]) -> torch.Tensor:
-        """One ``run_cri_filter(q, qd)`` from this-tick Isaac observations."""
-        q, qd = measured_arm_q_qd(obs, num_envs=self.num_envs, device=self.device)
-        self._cri_step_count += 1
-        self._cri_solve_count += 1
-        result = self._get_cri_solver().run_cri_filter(q, qd)
-        cri = torch.as_tensor(
-            result["cri_pre"], device=self.device, dtype=torch.float32
+    def _certified_cri(self) -> torch.Tensor:
+        """CRI of the pose this step commits. Missing certificates stay at 0."""
+        from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.constants import (
+            NUM_CRI_POINTS,
         )
-        if cri.dim() == 1:
-            cri = cri.unsqueeze(0)
-        return cri[: self.num_envs]
+
+        cri = getattr(self, "_cert_cri", None)
+        if cri is None:
+            return torch.zeros(
+                self.num_envs, NUM_CRI_POINTS, device=self.device, dtype=torch.float32
+            )
+        out = torch.as_tensor(cri, device=self.device, dtype=torch.float32)
+        if out.dim() == 1:
+            out = out.unsqueeze(0)
+        if out.shape[0] < self.num_envs:
+            full = torch.zeros(
+                self.num_envs, out.shape[-1], device=self.device, dtype=torch.float32
+            )
+            full[: out.shape[0]] = out
+            out = full
+        return out[: self.num_envs].clone()
 
     def _record_metrics(self, step_reward, terminations, infos):
         episode_info = {}
@@ -1391,7 +1259,9 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             self._cri_rewind_count = self._cri_rewind_count + rewind.to(
                 dtype=self._cri_rewind_count.dtype
             )
-        return obs, self._solve_cri_from_obs(obs), ids
+        cri_out = cri_pre.clone()
+        cri_out[ids.to(device=cri_out.device)] = 0
+        return obs, cri_out, ids
 
     def step(self, actions=None, auto_reset=True):
         from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.rewards import (
@@ -1512,7 +1382,10 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         cri_pre = None
         ovf = None
         if self._compute_cri:
-            cri_pre = self._solve_cri_from_obs(obs)
+            self._stamp_certified_arm(obs, skip_ids=isaac_reset_ids)
+            cri_pre = self._certified_cri()
+            if int(isaac_reset_ids.numel()) > 0:
+                cri_pre[isaac_reset_ids.to(device=cri_pre.device)] = 0
             self._traj_cri_measured = cri_pre.detach().clone()
             cri_limits = self._cri_ovf_term_limits()
             if self._cri_exceed_mode == "soft":

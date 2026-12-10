@@ -135,21 +135,16 @@ env:
       stand_height_m: 0.8
       robot_pos: [4.603651840801024, -1.4710035928444452, 0.8]
       robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-      # Solver input is measured q and joint_vel after the step.
-      # Below a network CRI of 0.96 the arm command is unchanged, including
-      # the band from 0.8 up to 0.96. Above 0.96 the joint-velocity direction
-      # stays the request and its length is multiplied by 0.96/peak.
-      # One re-solve follows; a peak still at or above 0.96 is scaled once more.
-      # Measured overflow and rewind stay at 0.96.
-      # filter_qd_req / filter_qd_used / filter_keep report the speeds.
+      # One physics step of 1/15 s. After it, PhysX arm joints are
+      # q + qd_cmd * dt and qd_cmd. The next CRI, joint position, and
+      # joint velocity are that pose. Overflow and rewind read that CRI.
+      sim_dt: 0.0666666667
+      decimation: 1
       cri_filter: True
       cri_filter_enabled: True
-      cri_filter_target: 0.8
-      cri_filter_proportional: true
-      cri_filter_direction_gain: 0.8
-      cri_filter_speed_enabled: false
-      cri_filter_strong_cri: 0.92
-      cri_filter_strong_target: 0.0095
+      cri_limit: 0.96
+      cbf_alpha: 0.02
+      cri_native_lib_root: /home/safetics/IsaacLab/source/isaaclab/isaaclab/assets/articulation
       # Crossing the CRI limit rewinds the arm to the spawn pose.
       # The episode clock keeps running and that step pays 0. A door
       # already past 0.2 is left open, so the per-step +1 continues.
@@ -250,21 +245,16 @@ env:
       stand_height_m: 0.8
       robot_pos: [4.603651840801024, -1.4710035928444452, 0.8]
       robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-      # Solver input is measured q and joint_vel after the step.
-      # Below a network CRI of 0.96 the arm command is unchanged, including
-      # the band from 0.8 up to 0.96. Above 0.96 the joint-velocity direction
-      # stays the request and its length is multiplied by 0.96/peak.
-      # One re-solve follows; a peak still at or above 0.96 is scaled once more.
-      # Measured overflow and rewind stay at 0.96.
-      # filter_qd_req / filter_qd_used / filter_keep report the speeds.
+      # One physics step of 1/15 s. After it, PhysX arm joints are
+      # q + qd_cmd * dt and qd_cmd. The next CRI, joint position, and
+      # joint velocity are that pose. Overflow and rewind read that CRI.
+      sim_dt: 0.0666666667
+      decimation: 1
       cri_filter: True
       cri_filter_enabled: True
-      cri_filter_target: 0.8
-      cri_filter_proportional: true
-      cri_filter_direction_gain: 0.8
-      cri_filter_speed_enabled: false
-      cri_filter_strong_cri: 0.92
-      cri_filter_strong_target: 0.0095
+      cri_limit: 0.96
+      cbf_alpha: 0.02
+      cri_native_lib_root: /home/safetics/IsaacLab/source/isaaclab/isaaclab/assets/articulation
       # Crossing the CRI limit rewinds the arm to the spawn pose.
       # The episode clock keeps running and that step pays 0. A door
       # already past 0.2 is left open, so the per-step +1 continues.
