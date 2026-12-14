@@ -1732,6 +1732,23 @@ def test_arm_target_ramps_over_the_physics_substeps():
     assert torch.equal(last, target)
 
 
+def test_position_command_step_is_decimation_one():
+    """The fridge step rejects a physics rate that would pass the command."""
+    from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (
+        require_position_command_step,
+    )
+
+    dt, step = require_position_command_step(None, None, 1.0 / 15.0)
+    assert step == 1
+    assert dt == pytest.approx(1.0 / 15.0)
+    dt, step = require_position_command_step(1.0 / 15.0, 1, 1.0 / 15.0)
+    assert step == 1
+    with pytest.raises(ValueError, match="decimation"):
+        require_position_command_step(1.0 / 120.0, 8, 1.0 / 15.0)
+    with pytest.raises(ValueError, match="physics dt"):
+        require_position_command_step(1.0 / 120.0, 1, 1.0 / 15.0)
+
+
 def test_command_velocity_covers_the_pose_step_in_one_physics_dt():
     """(target - q0) / dt is qd_cmd when the physics step is 1/15 s."""
     from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (

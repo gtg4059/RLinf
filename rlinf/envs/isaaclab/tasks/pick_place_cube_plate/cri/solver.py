@@ -766,6 +766,41 @@ class _CriSubprocessClient:
             else np.asarray(reply["cri_next"], dtype=np.float32),
         }
 
+    def run_cri_filter_position(
+        self,
+        q: np.ndarray,
+        q_tgt: np.ndarray,
+        dt: float,
+    ) -> dict[str, Any] | None:
+        """DLL position command. ``None`` when this worker's library has no entry."""
+        reply = self._call(
+            {
+                "op": "run_cri_filter_position",
+                "q": q,
+                "q_tgt": q_tgt,
+                "dt": float(dt),
+            }
+        )
+        if reply.get("q_cmd") is None:
+            return None
+        return {
+            "cri_pre": np.asarray(reply["cri_pre"], dtype=np.float32),
+            "qd_cmd": np.asarray(reply["qd_cmd"], dtype=np.float32),
+            "q_cmd": np.asarray(reply["q_cmd"], dtype=np.float32),
+            "delta": np.asarray(reply["delta"], dtype=np.float32),
+            "cri_limit": float(reply.get("cri_limit", CRI_FILTER_LIMIT)),
+            "cbf_alpha": float(reply.get("cbf_alpha", CBF_ALPHA)),
+            "approach_limit": float(
+                reply.get("approach_limit", CRI_FILTER_LIMIT * (1.0 - CBF_ALPHA))
+            ),
+            "enabled": bool(reply.get("enabled", True)),
+            "impact_jacobian": reply.get("impact_jacobian"),
+            "impact_dir": reply.get("impact_dir"),
+            "cri_next": None
+            if reply.get("cri_next") is None
+            else np.asarray(reply["cri_next"], dtype=np.float32),
+        }
+
     def close(self) -> None:
         proc = getattr(self, "_proc", None)
         if proc is not None:
@@ -1214,4 +1249,109 @@ class CriSolver:
             "enabled": enabled,
             "impact_jacobian": _geometry("impact_jacobian"),
             "impact_dir": _geometry("impact_dir"),
+        }
+
+    def run_cri_filter_position(
+        self,
+        q: np.ndarray | torch.Tensor,
+        q_tgt: np.ndarray | torch.Tensor,
+        dt: float,
+    ) -> dict[str, Any] | None:
+        """One ``RunSolver_CUDA_CRI_FilterPosition`` call.
+
+        Returns ``None`` when the loaded library has no position entry, so
+        the caller can keep ``q + qd_cmd * dt`` from the velocity filter.
+        """
+        self._require_cri_filter_api()
+        if self._remote is not None:
+            q_np = np.asarray(
+                q.detach().cpu() if isinstance(q, torch.Tensor) else q, dtype=np.float64
+            )
+            tgt_np = np.asarray(
+                q_tgt.detach().cpu() if isinstance(q_tgt, torch.Tensor) else q_tgt,
+                dtype=np.float64,
+            )
+            try:
+                return self._remote.run_cri_filter_position(q_np, tgt_np, float(dt))
+            except Exception as exc:
+                if not _is_linalg_inv_failure(exc):
+                    raise
+                logger.warning(
+                    "linalg.inv failed because the input matrix is singular; "
+                    "skipping the position CRI filter this step."
+                )
+                return None
+        native = getattr(self._solver, "run_cri_filter_position", None)
+        if not callable(native):
+            return None
+        q_in, tgt_in, batch = self._pad_batch(q, q_tgt)
+        try:
+            result = native(q_in.contiguous(), tgt_in.contiguous(), float(dt))
+            if str(self.device).startswith("cuda"):
+                torch.cuda.synchronize(self.device)
+        except Exception as exc:
+            if not _is_linalg_inv_failure(exc):
+                raise
+            logger.warning(
+                "linalg.inv failed because the input matrix is singular; "
+                "skipping the position CRI filter this step."
+            )
+            return None
+        if not isinstance(result, dict):
+            return None
+        q_cmd = self._as_cpu_f32(result.get("q_cmd"), batch)
+        if q_cmd is None or np.asarray(q_cmd).size == 0:
+            return None
+        q_cmd = np.asarray(q_cmd, dtype=np.float32)
+        if q_cmd.ndim == 1:
+            q_cmd = q_cmd[None, :]
+        q_cmd = q_cmd[:batch]
+        qd_cmd = self._as_cpu_f32(result.get("qd_cmd"), batch)
+        if qd_cmd is None or np.asarray(qd_cmd).size == 0:
+            qd_np = np.asarray(
+                q.detach().cpu() if isinstance(q, torch.Tensor) else q, dtype=np.float32
+            )
+            qd_cmd = np.zeros_like(qd_np if qd_np.ndim == 2 else qd_np[None, :])
+        else:
+            qd_cmd = np.asarray(qd_cmd, dtype=np.float32)
+            if qd_cmd.ndim == 1:
+                qd_cmd = qd_cmd[None, :]
+            qd_cmd = qd_cmd[:batch]
+        cri_pre = result.get("cri_pre")
+        cri_next_np = None
+        cri_next_raw = result.get("cri_next")
+        if isinstance(cri_pre, torch.Tensor):
+            cri_np = (
+                self._fit_cri_width(cri_pre, batch)
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float32, copy=False)
+            )
+        elif isinstance(cri_pre, np.ndarray):
+            cri_np = np.asarray(cri_pre, dtype=np.float32)[:batch]
+        else:
+            cri_np = np.zeros((batch, self.num_cri_points), dtype=np.float32)
+        if isinstance(cri_next_raw, torch.Tensor) and cri_next_raw.numel() > 0:
+            cri_next_np = (
+                self._fit_cri_width(cri_next_raw, batch)
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float32, copy=False)
+            )
+        elif isinstance(cri_next_raw, np.ndarray) and cri_next_raw.size > 0:
+            cri_next_np = np.asarray(cri_next_raw, dtype=np.float32)[:batch]
+        return {
+            "cri_pre": cri_np,
+            "cri_next": cri_next_np,
+            "qd_cmd": qd_cmd,
+            "q_cmd": q_cmd,
+            "delta": command_delta(qd_cmd, qd_cmd),
+            "cri_limit": float(result.get("cri_limit", self._cri_limit)),
+            "cbf_alpha": float(result.get("cbf_alpha", self._cbf_alpha)),
+            "approach_limit": float(result.get("approach_limit", self._approach_limit)),
+            "enabled": bool(result.get("enabled", self._filter_enabled)),
+            "impact_jacobian": None,
+            "impact_dir": None,
         }

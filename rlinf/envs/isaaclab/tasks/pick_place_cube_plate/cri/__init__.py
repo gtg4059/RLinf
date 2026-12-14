@@ -44,6 +44,7 @@ from .constants import (
 )
 from .filter import abs_joint_to_qd_nom
 from .filter import compute_episode_cri_f
+from .position_filter import run_cri_position_filter
 from .postprocess import apply_cri_zero_vel_filter, clamp_cri
 from .rewards import (
     CRI_OVF_REWARD_KEY,
@@ -101,4 +102,5 @@ __all__ = [
     "time_penalty_live_mask",
     "time_step_penalty",
     "resolve_analysis_dir",
+    "run_cri_position_filter",
 ]

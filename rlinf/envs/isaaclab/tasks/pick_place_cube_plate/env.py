@@ -1119,13 +1119,13 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         return slowed, over
 
     def _apply_enabled_cri_filter(self, actions, row_mask=None):
-        """Send one constant-velocity step. The filter writes ``qd_cmd``.
+        """Send one position step from ``run_cri_position_filter``.
 
         ``q`` is the pose committed on the previous step. The request is
-        ``clip((q_tgt - q) / dt)``. With the filter on, ``run_cri_filter``
-        replaces that velocity with ``qd_cmd``. The arm target and the
-        pose written onto the arm are ``q + qd_sent * dt``. The velocity
-        written onto the arm is ``qd_sent``. Rows near the handle, and a
+        ``clip((q_tgt - q) / dt)``. With the filter on, one velocity DLL
+        call returns ``q_cmd = q + qd_cmd * dt``. The arm target is that
+        position. A hard scale rebuilds it from the slowed velocity.
+        The drive velocity is ``qd_sent``. Rows near the handle, and a
         filter that is off, keep the clipped request. The gripper channel
         stays as written.
         """
@@ -1177,17 +1177,33 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         qd_lib = None
         qd_from_filter = False
         if self._cri_filter_enabled and bool(solve_rows.any()):
-            result = self._get_cri_solver().run_cri_filter(q[:n], qd_req)
+            from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.position_filter import (
+                run_cri_position_filter,
+            )
+
+            # One velocity-DLL call. q_cmd is the absolute joint position
+            # of that step. A later hard scale rebuilds the position from
+            # the slowed velocity.
+            result = run_cri_position_filter(
+                self._get_cri_solver(),
+                q[:n],
+                act[:n, :7],
+                float(self._cri_step_dt),
+                self._arm_qd_limit(),
+            )
             self._cri_solve_count += 1
-            qd_lib = result.get("qd_cmd") if isinstance(result, dict) else None
-            if qd_lib is None:
-                qd_lib = qd_sent
-            else:
-                qd_from_filter = True
+            qd_req = result["qd_rl"]
+            q_cmd = result["q_cmd"]
+            qd_sent = qd_req[:, :7].clone()
+            qd_lib = result["qd_cmd"]
+            qd_from_filter = bool(result.get("qd_cmd_from_dll"))
+            if qd_from_filter:
                 qd_lib = torch.as_tensor(qd_lib, device=act.device, dtype=torch.float32)
                 if qd_lib.ndim == 1:
                     qd_lib = qd_lib.unsqueeze(0)
                 qd_lib = qd_lib[:n, :7]
+            else:
+                qd_lib = qd_sent
             qd_sent = torch.where(solve_rows.unsqueeze(-1), qd_lib, qd_sent)
             cri_next = result.get("cri_next") if isinstance(result, dict) else None
             cri_pre = result.get("cri_pre") if isinstance(result, dict) else None
@@ -1196,16 +1212,26 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
                 if cri_req.dim() == 1:
                     cri_req = cri_req.unsqueeze(0)
                 cri_req = cri_req[:n].detach()
-            qd_sent, _scaled = IsaaclabPickPlaceCubePlateEnv._scale_over_limit_velocity(
+            qd_sent, scaled = IsaaclabPickPlaceCubePlateEnv._scale_over_limit_velocity(
                 qd_sent,
                 solve_rows,
                 cri_next,
                 float(getattr(self, "_cri_limit", 0.96)),
                 float(getattr(self, "_cri_hard_scale", 0.0)),
             )
+        else:
+            q_cmd = None
+            scaled = None
         filtered = apply_filtered_arm_targets(
             act[:n], q[:n], qd_sent, self._cri_step_dt
         )
+        if q_cmd is not None and scaled is not None:
+            keep = solve_rows & ~scaled
+            filtered[:, :7] = torch.where(
+                keep.unsqueeze(-1),
+                q_cmd[:n].to(device=filtered.device, dtype=filtered.dtype),
+                filtered[:, :7],
+            )
         merged = act.clone()
         merged[:n, :7] = torch.where(mask.unsqueeze(-1), filtered[:, :7], merged[:n, :7])
         IsaaclabPickPlaceCubePlateEnv._note_filter_speed(

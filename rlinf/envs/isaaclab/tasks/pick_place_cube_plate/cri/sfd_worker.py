@@ -130,13 +130,43 @@ def main() -> int:
         if not msg or msg.get("op") == "stop":
             return 0
         op = msg.get("op")
-        if op not in ("compute", "run_cri_filter", "cri_at_motion_state"):
+        if op not in (
+            "compute",
+            "run_cri_filter",
+            "run_cri_filter_position",
+            "cri_at_motion_state",
+        ):
             _send({"error": f"unknown op {op}"})
             continue
         try:
             if op == "cri_at_motion_state":
                 cri = solver.cri_at_motion_state(msg["q"], msg["qd"])
                 _send({"cri": np.asarray(cri, dtype=np.float32)})
+                continue
+            if op == "run_cri_filter_position":
+                result = solver.run_cri_filter_position(
+                    msg["q"], msg["q_tgt"], float(msg["dt"])
+                )
+                if result is None or result.get("q_cmd") is None:
+                    _send({"q_cmd": None})
+                    continue
+                _send(
+                    {
+                        "cri_pre": np.asarray(result["cri_pre"], dtype=np.float32),
+                        "cri_next": None
+                        if result.get("cri_next") is None
+                        else np.asarray(result["cri_next"], dtype=np.float32),
+                        "qd_cmd": np.asarray(result["qd_cmd"], dtype=np.float32),
+                        "q_cmd": np.asarray(result["q_cmd"], dtype=np.float32),
+                        "delta": np.asarray(result["delta"], dtype=np.float32),
+                        "cri_limit": float(result["cri_limit"]),
+                        "cbf_alpha": float(result["cbf_alpha"]),
+                        "approach_limit": float(result["approach_limit"]),
+                        "enabled": bool(result["enabled"]),
+                        "impact_jacobian": result.get("impact_jacobian"),
+                        "impact_dir": result.get("impact_dir"),
+                    }
+                )
                 continue
             if op == "run_cri_filter":
                 result = solver.run_cri_filter(msg["q"], msg["qd"])

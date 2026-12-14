@@ -59,6 +59,43 @@ def command_joint_velocity(
     return (target - q0) / step
 
 
+def require_position_command_step(
+    sim_dt: float | None,
+    decimation: int | None,
+    control_dt: float,
+) -> tuple[float, int]:
+    """Physics settings that integrate one position command in one step.
+
+    The position filter returns ``q + qd_cmd * control_dt``. The drive
+    then uses ``(target - q0) / physics_dt``. Those match when the
+    physics step is the control period and decimation is 1.
+
+    Args:
+        sim_dt: Requested physics step, or ``None`` to use ``control_dt``.
+        decimation: Physics steps per command, or ``None`` for 1.
+        control_dt: CRI and policy period in seconds.
+
+    Returns:
+        ``(physics_dt, decimation)`` with decimation 1 and
+        ``physics_dt == control_dt``.
+    """
+    step = 1 if decimation is None else int(decimation)
+    if step != 1:
+        raise ValueError(
+            "the position command integrates over one physics step; "
+            f"decimation is {step}"
+        )
+    period = float(control_dt)
+    if period <= 0.0:
+        raise ValueError(f"control_dt must be positive, got {period}")
+    dt = period if sim_dt is None else float(sim_dt)
+    if abs(dt - period) > 1e-5:
+        raise ValueError(
+            f"physics dt {dt} must equal the position-command period {period}"
+        )
+    return dt, step
+
+
 def clip_coupling_effort(effort: torch.Tensor, limit: torch.Tensor) -> torch.Tensor:
     """Clamp ``C(q, qd)`` compensation to the per-joint effort limit, in N·m."""
     cap = limit.abs()

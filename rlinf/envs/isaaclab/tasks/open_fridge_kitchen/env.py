@@ -973,8 +973,17 @@ class IsaaclabOpenFridgeKitchenEnv(IsaaclabPickPlaceCubePlateEnv):
         wrist_cam = getattr(self.cfg.init_params, "wrist_cam", None)
         eval_cam = getattr(self.cfg.init_params, "eval_cam", None)
         episode_length_s = getattr(self.cfg.init_params, "episode_length_s", None)
-        sim_dt = getattr(self.cfg.init_params, "sim_dt", None)
-        decimation = getattr(self.cfg.init_params, "decimation", None)
+        from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (
+            require_position_command_step,
+        )
+
+        # The position filter's q_cmd is integrated by one physics step.
+        # That step is cri_step_dt, so decimation stays 1.
+        sim_dt, decimation = require_position_command_step(
+            getattr(self.cfg.init_params, "sim_dt", None),
+            getattr(self.cfg.init_params, "decimation", None),
+            float(getattr(self.cfg.init_params, "cri_step_dt", 1.0 / 15.0)),
+        )
         stand_height_m = self._stand_height_m
         isaac_success_termination = self._isaac_success_termination
         # Copy config into locals. The nested factory is cloudpickled into
@@ -1073,11 +1082,9 @@ class IsaaclabOpenFridgeKitchenEnv(IsaaclabPickPlaceCubePlateEnv):
                 isaac_env_cfg.terminations.success.func = fridge_success_disabled
             if episode_length_s is not None:
                 isaac_env_cfg.episode_length_s = float(episode_length_s)
-            if sim_dt is not None:
-                isaac_env_cfg.sim.dt = float(sim_dt)
-            if decimation is not None:
-                isaac_env_cfg.decimation = int(decimation)
-                isaac_env_cfg.sim.render_interval = isaac_env_cfg.decimation
+            isaac_env_cfg.sim.dt = float(sim_dt)
+            isaac_env_cfg.decimation = int(decimation)
+            isaac_env_cfg.sim.render_interval = isaac_env_cfg.decimation
             if table_cam is not None:
                 h = int(table_cam.height)
                 w = int(table_cam.width)
