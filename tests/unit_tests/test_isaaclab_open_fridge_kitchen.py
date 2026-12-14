@@ -1656,6 +1656,41 @@ def test_closed_hinge_skips_the_success_step_and_restarts():
     assert nxt[1].item() == pytest.approx(-0.00025)
 
 
+def test_dll_command_matches_simulator_joints_only_when_they_are_equal():
+    """The gap is |DLL q, qd − PhysX q, qd| before the observation is stamped."""
+    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
+        IsaaclabPickPlaceCubePlateEnv,
+    )
+
+    q = torch.tensor([[0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    qd = torch.tensor([[0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    env = type("Gap", (), {})()
+    env.device = torch.device("cpu")
+    env._cert_q = q
+    env._cert_qd = qd
+    env._cert_rows = torch.tensor([True])
+    env._dll_sim_q_sum = torch.zeros(1)
+    env._dll_sim_q_max = torch.zeros(1)
+    env._dll_sim_qd_sum = torch.zeros(1)
+    env._dll_sim_qd_max = torch.zeros(1)
+    env._dll_sim_steps = torch.zeros(1)
+    env._dll_sim_qd_steps = torch.zeros(1)
+    same = {
+        "states": torch.cat([q, torch.zeros(1, 1)], dim=-1),
+        "joint_vel": qd,
+    }
+    IsaaclabPickPlaceCubePlateEnv._note_dll_sim_gap(env, same)
+    assert env._dll_sim_q_max.item() == pytest.approx(0.0)
+    assert env._dll_sim_qd_max.item() == pytest.approx(0.0)
+    shifted = {
+        "states": torch.cat([q + 0.05, torch.zeros(1, 1)], dim=-1),
+        "joint_vel": qd + 0.25,
+    }
+    IsaaclabPickPlaceCubePlateEnv._note_dll_sim_gap(env, shifted)
+    assert env._dll_sim_q_max.item() == pytest.approx(0.05)
+    assert env._dll_sim_qd_max.item() == pytest.approx(0.25)
+
+
 def test_kitchen_kit_factory_does_not_close_over_the_env():
     """The Kit spawn pickles the factory. ``self`` would carry CoreService."""
     import ast
@@ -1695,3 +1730,52 @@ def test_arm_target_ramps_over_the_physics_substeps():
     assert mid[0, 0].item() == pytest.approx(0.08)
     assert last[0, 0].item() == pytest.approx(0.16)
     assert torch.equal(last, target)
+
+
+def test_command_velocity_covers_the_pose_step_in_one_physics_dt():
+    """(target - q0) / dt is qd_cmd when the physics step is 1/15 s."""
+    from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (
+        command_joint_velocity,
+    )
+
+    q0 = torch.zeros(1, 7)
+    target = torch.zeros(1, 7)
+    target[0, 0] = 0.02
+    qd = command_joint_velocity(q0, target, 1.0 / 15.0)
+    assert qd[0, 0].item() == pytest.approx(0.3)
+    assert torch.count_nonzero(qd[0, 1:]).item() == 0
+
+
+def test_coupling_effort_stays_inside_the_joint_limit():
+    """C(q, qd) compensation is clamped to the arm effort limit."""
+    from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (
+        clip_coupling_effort,
+    )
+
+    effort = torch.tensor([[100.0, -20.0, 5.0]])
+    limit = torch.tensor([[87.0, 12.0, 12.0]])
+    clipped = clip_coupling_effort(effort, limit)
+    assert clipped[0, 0].item() == pytest.approx(87.0)
+    assert clipped[0, 1].item() == pytest.approx(-12.0)
+    assert clipped[0, 2].item() == pytest.approx(5.0)
+
+
+def test_arm_drive_holds_velocity_and_does_not_write_the_pose():
+    """The arm drive is a velocity hold. The action does not write joint position."""
+    from pathlib import Path
+
+    from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (
+        ARM_VELOCITY_HOLD_DAMPING,
+        ARM_VELOCITY_HOLD_FRICTION,
+        ARM_VELOCITY_HOLD_STIFFNESS,
+    )
+
+    assert ARM_VELOCITY_HOLD_STIFFNESS == 0.0
+    assert ARM_VELOCITY_HOLD_DAMPING == pytest.approx(1.0e25)
+    assert ARM_VELOCITY_HOLD_FRICTION == 0.0
+    action = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf/envs/isaaclab/tasks/open_fridge_kitchen/mdp.py"
+    ).read_text(encoding="utf-8")
+    assert "set_dof_positions" not in action
+    assert "get_coriolis_and_centrifugal_compensation_forces" in action

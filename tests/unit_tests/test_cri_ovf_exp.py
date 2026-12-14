@@ -406,6 +406,74 @@ def test_dll_cri_next_is_the_certificate_without_a_second_solve():
     assert torch.allclose(env._cert_cri[:, 0], torch.tensor([0.43]))
 
 
+def test_training_scales_an_over_limit_certificate_without_atmotionstate():
+    """A peak at 0.96 is sent at 0.1. Training keeps cri_next."""
+    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
+        IsaaclabPickPlaceCubePlateEnv,
+    )
+
+    dt = 1.0 / 15.0
+    actions = torch.zeros(2, 8)
+    actions[:, 0] = 0.12
+
+    class _Solver:
+        def run_cri_filter(self, q_in, qd_in):
+            del q_in
+            cmd = torch.zeros_like(qd_in)
+            cmd[:, 0] = 0.4
+            cri = torch.zeros(qd_in.shape[0], 9)
+            cri[:, 0] = torch.tensor([1.20, 0.50])
+            return {"qd_cmd": cmd, "cri_next": cri}
+
+        def cri_at_motion_state(self, q_in, qd_in):
+            raise AssertionError("training does not recompute the slowed command")
+
+    env = _filter_env(torch.zeros(2, 7), _Solver(), dt)
+    env._cri_limit = 0.96
+    env._cri_hard_scale = 0.1
+    env._cri_post_recompute = False
+    out = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
+    assert torch.allclose(out[0, 0], torch.tensor(0.04 * dt))
+    assert torch.allclose(out[1, 0], torch.tensor(0.4 * dt))
+    assert torch.allclose(env._cert_qd[0, 0], torch.tensor(0.04))
+    assert torch.allclose(env._cert_qd[1, 0], torch.tensor(0.4))
+    assert torch.allclose(env._cert_cri[:, 0], torch.tensor([1.20, 0.50]))
+
+
+def test_evaluation_recomputes_cri_on_the_slowed_command():
+    """Evaluation calls AtMotionState with the 0.1 velocity."""
+    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
+        IsaaclabPickPlaceCubePlateEnv,
+    )
+
+    dt = 1.0 / 15.0
+    actions = torch.zeros(1, 8)
+    actions[0, 0] = 0.12
+
+    class _Solver:
+        def run_cri_filter(self, q_in, qd_in):
+            del q_in
+            cmd = torch.zeros_like(qd_in)
+            cmd[:, 0] = 0.4
+            return {"qd_cmd": cmd, "cri_next": torch.full((qd_in.shape[0], 9), 1.2)}
+
+        def cri_at_motion_state(self, q_in, qd_in):
+            self.qd0 = float(torch.as_tensor(qd_in).reshape(-1)[0])
+            self.q0 = float(torch.as_tensor(q_in).reshape(-1)[0])
+            return torch.full((1, 9), 0.2)
+
+    solver = _Solver()
+    env = _filter_env(torch.zeros(1, 7), solver, dt)
+    env._cri_limit = 0.96
+    env._cri_hard_scale = 0.1
+    env._cri_post_recompute = True
+    out = IsaaclabPickPlaceCubePlateEnv._apply_enabled_cri_filter(env, actions)
+    assert solver.qd0 == pytest.approx(0.04)
+    assert solver.q0 == pytest.approx(0.04 * dt)
+    assert torch.allclose(out[0, 0], torch.tensor(0.04 * dt))
+    assert torch.allclose(env._cert_cri[:, 0], torch.tensor([0.2]))
+
+
 def test_suppressed_row_still_forwards_its_own_command():
     """cri_next covers the filtered row. The near-handle row is forwarded alone."""
     from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (

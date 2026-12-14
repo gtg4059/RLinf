@@ -47,9 +47,10 @@ init_params:
   # Isaac Lab init_state.rot is wxyz. +90 deg yaw aims converted DROID cams
   # at the fridge door (+Y). Identity looks along +X, away from the door.
   robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-  # One 1/120 s physics step per command. Train and eval both
-  # inherit this unless a recipe overrides it.
-  sim_dt: 0.0083333333
+  # One 1/15 s physics step per command, the same period CRI
+  # integrates. Train and eval both inherit this unless a recipe
+  # overrides it. 450 steps then cover 30 s.
+  sim_dt: 0.0666666667
   decimation: 1
   # One run_cri_filter per command. Its velocity is the motor command
   # over cri_step_dt (1/15 s), not the PhysX velocity inside a substep.

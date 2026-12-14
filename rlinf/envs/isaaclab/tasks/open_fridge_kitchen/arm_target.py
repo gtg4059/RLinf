@@ -12,11 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""15 Hz joint targets split across PhysX substeps. No Isaac Lab import."""
+"""15 Hz joint targets and the velocity hold that integrates them. No Isaac Lab import."""
 
 from __future__ import annotations
 
 import torch
+
+# Velocity hold for the CRI step. Stiffness 0 leaves a position error with no
+# torque. Damping 1e25 holds the velocity target. Friction 0 does not pull
+# the joint off ``qd_cmd`` during the position iterations.
+ARM_VELOCITY_HOLD_STIFFNESS = 0.0
+ARM_VELOCITY_HOLD_DAMPING = 1.0e25
+ARM_VELOCITY_HOLD_FRICTION = 0.0
 
 
 def ramp_joint_target(
@@ -29,10 +36,30 @@ def ramp_joint_target(
 
     ``substep`` is 1-based within the control step. The last physics step
     holds ``target``. Earlier steps hold the matching fraction of
-    ``target - q0``, so the implicit actuator follows the 1/15 s command
-    instead of the whole move on the first 1/120 s step. This does not
-    write joint position or velocity.
+    ``target - q0``. With decimation 1 the only step holds ``target``.
+    This does not write joint position or velocity.
     """
     n = max(int(decimation), 1)
     done = min(max(int(substep), 0), n)
     return q0 + (target - q0) * (done / n)
+
+
+def command_joint_velocity(
+    q0: torch.Tensor,
+    target: torch.Tensor,
+    dt: float,
+) -> torch.Tensor:
+    """Joint velocity that covers ``target - q0`` in one physics step.
+
+    ``dt`` is the physics step, which matches the CRI period when both
+    are 1/15 s. The result is ``qd_cmd`` when ``target`` is
+    ``q0 + qd_cmd * dt``.
+    """
+    step = max(float(dt), 1e-8)
+    return (target - q0) / step
+
+
+def clip_coupling_effort(effort: torch.Tensor, limit: torch.Tensor) -> torch.Tensor:
+    """Clamp ``C(q, qd)`` compensation to the per-joint effort limit, in N·m."""
+    cap = limit.abs()
+    return effort.clamp(-cap, cap)

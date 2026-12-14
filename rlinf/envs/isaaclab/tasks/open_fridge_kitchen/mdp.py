@@ -32,7 +32,8 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 
 from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (
-    ramp_joint_target,
+    clip_coupling_effort,
+    command_joint_velocity,
 )
 from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.door import (
     compute_door_openness,
@@ -57,21 +58,34 @@ _FRIDGE_DOOR_JOINT = "fridge_door_joint"
 
 
 class CommitAbsoluteJointPositionAction(JointPositionAction):
-    """Absolute joint targets tracked by the arm PD across one control step.
+    """Absolute arm position, integrated as the CRI velocity.
 
-    The 15 Hz target is split over ``decimation`` physics steps. Joint
-    position and velocity in PhysX are left to the contact solver. CRI
-    still uses the commanded pose and the previous step's CRI.
+    ``apply_actions`` stores the command-start arm position. The sent
+    velocity is ``(target - q0) / physics_dt``, which is ``qd_cmd`` when
+    the physics step is the CRI period. That velocity is written onto the
+    arm before the step, and the velocity target is the same value.
+
+    PhysX advances the joint angle with the velocity already on the joint.
+    The drive target is applied as that step's final velocity, so the angle
+    would otherwise move at the previous command. ``C(q, qd)`` at ``qd_cmd``
+    is applied as a feed-forward effort so the drive holds that velocity and
+    the integrated angle stays near ``q + qd_cmd * dt``.
+
+    The arm position is not written after the physics step. Gripper and
+    fridge joints are left unchanged. The stored CRI certificate is not
+    recomputed.
     """
 
     def __init__(self, cfg: JointPositionActionCfg, env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
         self._q_at_command: torch.Tensor | None = None
-        self._substep = 0
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        self._q_at_command = None
+        super().reset(env_ids)
 
     def process_actions(self, actions: torch.Tensor) -> None:
         self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
-        self._substep = 0
         super().process_actions(actions)
 
     def apply_actions(self) -> None:
@@ -80,11 +94,48 @@ class CommitAbsoluteJointPositionAction(JointPositionAction):
         if q0 is None or target.shape != q0.shape:
             self._asset.set_joint_position_target(target, joint_ids=self._joint_ids)
             return
-        self._substep += 1
-        held = ramp_joint_target(
-            q0, target, self._substep, int(self._env.cfg.decimation)
-        )
-        self._asset.set_joint_position_target(held, joint_ids=self._joint_ids)
+        qd_cmd = command_joint_velocity(q0, target, float(self._env.physics_dt))
+        # Stiffness is 0, so this position target does not pull the arm.
+        # The step is the velocity integral.
+        self._asset.set_joint_position_target(q0, joint_ids=self._joint_ids)
+        self._asset.set_joint_velocity_target(qd_cmd, joint_ids=self._joint_ids)
+        self._write_arm_velocity(qd_cmd)
+        self._write_coupling_effort()
+
+    def _write_arm_velocity(self, qd_cmd: torch.Tensor) -> None:
+        """Write ``qd_cmd`` on the arm before the physics step."""
+        view = getattr(self._asset, "root_physx_view", None)
+        if view is None:
+            return
+        vel = self._asset.data.joint_vel
+        vel[:, self._joint_ids] = qd_cmd
+        indices = getattr(self._asset, "_ALL_INDICES", None)
+        if indices is None:
+            view.set_dof_velocities(vel)
+        else:
+            view.set_dof_velocities(vel, indices)
+
+    def _write_coupling_effort(self) -> None:
+        """Apply ``C(q, qd_cmd)`` so the drive holds the commanded velocity.
+
+        Gravity is already off for this robot. This effort does not cancel
+        gravity. It is clamped to the arm effort limit.
+        """
+        view = getattr(self._asset, "root_physx_view", None)
+        sim_view = getattr(self._asset, "_physics_sim_view", None)
+        if view is None or sim_view is None:
+            return
+        if not hasattr(sim_view, "update_articulations_kinematic"):
+            return
+        if not hasattr(view, "get_coriolis_and_centrifugal_compensation_forces"):
+            return
+        sim_view.update_articulations_kinematic()
+        coriolis = view.get_coriolis_and_centrifugal_compensation_forces()
+        effort = coriolis[:, self._joint_ids]
+        limits = getattr(self._asset.data, "joint_effort_limits", None)
+        if isinstance(limits, torch.Tensor) and limits.shape[-1] >= effort.shape[-1]:
+            effort = clip_coupling_effort(effort, limits[:, self._joint_ids])
+        self._asset.set_joint_effort_target(effort, joint_ids=self._joint_ids)
 
 
 @configclass

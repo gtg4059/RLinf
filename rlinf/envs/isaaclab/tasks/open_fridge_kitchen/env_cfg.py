@@ -43,6 +43,11 @@ from isaaclab.sim.spawners.from_files.from_files_cfg import GroundPlaneCfg, UsdF
 from isaaclab.utils import configclass
 
 from . import mdp
+from .arm_target import (
+    ARM_VELOCITY_HOLD_DAMPING,
+    ARM_VELOCITY_HOLD_FRICTION,
+    ARM_VELOCITY_HOLD_STIFFNESS,
+)
 from .materials import prepare_kitchen_fridge_materials
 from .placement import arena_open_fridge_fridge_root_pos, arena_open_fridge_robot_pos
 
@@ -50,10 +55,11 @@ from .placement import arena_open_fridge_fridge_root_pos, arena_open_fridge_robo
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 _DEFAULT_ARENA_ASSETS = str(_REPO_ROOT / ".assets" / "isaaclab_arena")
 
-# One physics step per command. The step stays 1/120 s, so a 450-step
-# episode is 3.75 s. CRI still integrates the command over 1/15 s.
+# One physics step per command, and that step is the 1/15 s CRI period.
+# A 450-step episode is 30 s. The Kit action writes the command pose
+# after this step, so the simulator joint and q + qd_cmd·dt share dt.
 _ISAACLAB_DECIMATION = 1
-_ISAACLAB_SIM_DT = 1.0 / 120.0
+_ISAACLAB_SIM_DT = 1.0 / 15.0
 
 
 def _resolve_arena_assets_root() -> str:
@@ -106,7 +112,10 @@ class OpenFridgeKitchenSceneCfg(InteractiveSceneCfg):
             articulation_props=sim_utils.ArticulationRootPropertiesCfg(
                 enabled_self_collisions=False,
                 solver_position_iteration_count=64,
-                solver_velocity_iteration_count=0,
+                # One velocity iteration lets the velocity hold settle.
+                # Arm friction is 0, so the position iterations do not drag
+                # the joint off ``qd_cmd``.
+                solver_velocity_iteration_count=1,
             ),
         ),
         init_state=ArticulationCfg.InitialStateCfg(
@@ -128,19 +137,33 @@ class OpenFridgeKitchenSceneCfg(InteractiveSceneCfg):
         ),
         soft_joint_pos_limit_factor=1.0,
         actuators={
+            # Velocity hold, not a position PD. Implicit actuators ignore
+            # ``velocity_limit``, so ``velocity_limit_sim`` is the drive cap.
+            # Stiffness 0 and damping 1e25 keep the joint on ``qd_cmd``.
+            # Friction 0 does not pull that velocity off during the step.
             "panda_shoulder": ImplicitActuatorCfg(
                 joint_names_expr=["panda_joint[1-4]"],
                 effort_limit=87.0,
+                effort_limit_sim=87.0,
                 velocity_limit=2.175,
-                stiffness=400.0,
-                damping=80.0,
+                velocity_limit_sim=2.175,
+                stiffness=ARM_VELOCITY_HOLD_STIFFNESS,
+                damping=ARM_VELOCITY_HOLD_DAMPING,
+                friction=ARM_VELOCITY_HOLD_FRICTION,
+                dynamic_friction=ARM_VELOCITY_HOLD_FRICTION,
+                viscous_friction=ARM_VELOCITY_HOLD_FRICTION,
             ),
             "panda_forearm": ImplicitActuatorCfg(
                 joint_names_expr=["panda_joint[5-7]"],
                 effort_limit=12.0,
+                effort_limit_sim=12.0,
                 velocity_limit=2.61,
-                stiffness=400.0,
-                damping=80.0,
+                velocity_limit_sim=2.61,
+                stiffness=ARM_VELOCITY_HOLD_STIFFNESS,
+                damping=ARM_VELOCITY_HOLD_DAMPING,
+                friction=ARM_VELOCITY_HOLD_FRICTION,
+                dynamic_friction=ARM_VELOCITY_HOLD_FRICTION,
+                viscous_friction=ARM_VELOCITY_HOLD_FRICTION,
             ),
             "gripper": ImplicitActuatorCfg(
                 joint_names_expr=["finger_joint"],
@@ -268,8 +291,10 @@ class OpenFridgeKitchenSceneCfg(InteractiveSceneCfg):
 class ActionsCfg:
     """Arena ``DroidAbsoluteJointPositionActionsCfg``.
 
-    The arm PD tracks the 15 Hz target over the physics substeps. PhysX
-    joint state is not overwritten after a contact solve.
+    The arm command is an absolute joint position. The drive holds
+    ``(target - q0) / physics_dt``. Coupling compensation at that velocity
+    keeps the step near ``q + qd_cmd * dt``. The arm position is not written
+    after the physics step.
     """
 
     arm_action: mdp.CommitAbsoluteJointPositionActionCfg = (

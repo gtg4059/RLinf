@@ -93,7 +93,7 @@ env:
   group_name: "EnvGroup"
 
   train:
-    # 450 steps is 3.75 s at decimation 1 (sim_dt 1/120). Two collects per update, 72 envs/GPU:
+    # 450 steps is 30 s at decimation 1 (sim_dt 1/15). Two collects per update, 72 envs/GPU:
     # 72*2*(450/15) = 4320 chunks/rank.
     rollout_epoch: 2
     # 72 envs/GPU. 1 visible GPU → 72. 8 GPUs → 576.
@@ -137,18 +137,21 @@ env:
       stand_height_m: 0.8
       robot_pos: [4.603651840801024, -1.4710035928444452, 0.8]
       robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-      # One 1/120 s physics step per command. The command period is
-      # sim_dt, so 450 steps cover 3.75 s. CRI still integrates over 1/15 s.
-      sim_dt: 0.0083333333
+      # One 1/15 s physics step per command. The command period is
+      # sim_dt, so 450 steps cover 30 s and match cri_step_dt.
+      sim_dt: 0.0666666667
       decimation: 1
       cri_step_dt: 0.0666666667
       cri_filter: True
       cri_filter_enabled: True
       cri_limit: 0.96
-      # Request peak in [cri_limit, cri_rollback_limit) uses qd_cmd.
-      # A peak at or above cri_rollback_limit keeps the clipped target
-      # and rewinds the arm to the spawn pose. The episode clock keeps
-      # running and that step pays 0. A door already past 0.2 stays open.
+      # A certificate at or above cri_limit is sent at this fraction of qd_cmd.
+      # Training keeps that certificate. It does not call AtMotionState.
+      cri_hard_scale: 0.1
+      cri_post_recompute: false
+      # A peak at or above cri_rollback_limit rewinds the arm to the spawn
+      # pose. The episode clock keeps running and that step pays 0.
+      # A door already past 0.2 stays open.
       cri_rollback_limit: 1.99
       cbf_alpha: 0.02
       # Unset: CriSolver loads sfd_coreservice from the in-repo cri package
@@ -222,7 +225,7 @@ env:
     enable_offload: true
     offload_policy: shutdown
     total_num_envs: 4
-    # 3.75 s at decimation 1, same horizon as train.
+    # 30 s at decimation 1, same horizon as train.
     max_episode_steps: 450
     max_steps_per_rollout_epoch: 450
     auto_reset: False
@@ -252,18 +255,21 @@ env:
       stand_height_m: 0.8
       robot_pos: [4.603651840801024, -1.4710035928444452, 0.8]
       robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-      # One 1/120 s physics step per command. The command period is
-      # sim_dt, so 450 steps cover 3.75 s. CRI still integrates over 1/15 s.
-      sim_dt: 0.0083333333
+      # One 1/15 s physics step per command. The command period is
+      # sim_dt, so 450 steps cover 30 s and match cri_step_dt.
+      sim_dt: 0.0666666667
       decimation: 1
       cri_step_dt: 0.0666666667
       cri_filter: True
       cri_filter_enabled: True
       cri_limit: 0.96
-      # Request peak in [cri_limit, cri_rollback_limit) uses qd_cmd.
-      # A peak at or above cri_rollback_limit keeps the clipped target
-      # and rewinds the arm to the spawn pose. The episode clock keeps
-      # running and that step pays 0. A door already past 0.2 stays open.
+      # A certificate at or above cri_limit is sent at this fraction of qd_cmd.
+      # Evaluation recomputes CRI on that slowed velocity.
+      cri_hard_scale: 0.1
+      cri_post_recompute: true
+      # A peak at or above cri_rollback_limit rewinds the arm to the spawn
+      # pose. The episode clock keeps running and that step pays 0.
+      # A door already past 0.2 stays open.
       cri_rollback_limit: 1.99
       cbf_alpha: 0.02
       # Unset: CriSolver loads sfd_coreservice from the in-repo cri package

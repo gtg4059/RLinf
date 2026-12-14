@@ -360,6 +360,12 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         self._compute_cri = bool(init_params.get("compute_cri", True))
         self._cri_filter = bool(init_params.get("cri_filter", True))
         self._cri_limit = float(init_params.get("cri_limit", 0.96))
+        # 0 leaves the DLL velocity. 0.1 sends that velocity at 10% when the
+        # certificate is still at or above cri_limit. The filter must be on.
+        self._cri_hard_scale = float(init_params.get("cri_hard_scale", 0.0))
+        # False: keep the DLL certificate. True: AtMotionState on a sent
+        # velocity that is not the DLL velocity, including the 10% cut.
+        self._cri_post_recompute = bool(init_params.get("cri_post_recompute", True))
         self._cbf_alpha = float(init_params.get("cbf_alpha", 0.02))
         self._cri_filter_enabled = bool(init_params.get("cri_filter_enabled", False))
         native_lib = init_params.get("cri_native_lib_root", None)
@@ -514,6 +520,24 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         self._filter_steps = torch.zeros(
             self.num_envs, dtype=torch.float32, device=self.device
         )
+        self._dll_sim_q_sum = torch.zeros(
+            self.num_envs, dtype=torch.float32, device=self.device
+        )
+        self._dll_sim_q_max = torch.zeros(
+            self.num_envs, dtype=torch.float32, device=self.device
+        )
+        self._dll_sim_qd_sum = torch.zeros(
+            self.num_envs, dtype=torch.float32, device=self.device
+        )
+        self._dll_sim_qd_max = torch.zeros(
+            self.num_envs, dtype=torch.float32, device=self.device
+        )
+        self._dll_sim_steps = torch.zeros(
+            self.num_envs, dtype=torch.float32, device=self.device
+        )
+        self._dll_sim_qd_steps = torch.zeros(
+            self.num_envs, dtype=torch.float32, device=self.device
+        )
         self._prev_action = None
         self._prev_action_valid = torch.zeros(
             self.num_envs, dtype=torch.bool, device=self.device
@@ -603,6 +627,13 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
                 self._filter_qd_used_sum.index_fill_(0, ids, 0.0)
                 self._filter_keep_sum.index_fill_(0, ids, 0.0)
                 self._filter_steps.index_fill_(0, ids, 0.0)
+            if getattr(self, "_dll_sim_steps", None) is not None:
+                self._dll_sim_q_sum.index_fill_(0, ids, 0.0)
+                self._dll_sim_q_max.index_fill_(0, ids, 0.0)
+                self._dll_sim_qd_sum.index_fill_(0, ids, 0.0)
+                self._dll_sim_qd_max.index_fill_(0, ids, 0.0)
+                self._dll_sim_steps.index_fill_(0, ids, 0.0)
+                self._dll_sim_qd_steps.index_fill_(0, ids, 0.0)
             if getattr(self, "_prev_action_valid", None) is not None:
                 self._prev_action_valid.index_fill_(0, ids, False)
             if getattr(self, "_cri_rewind_count", None) is not None:
@@ -625,6 +656,13 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             self._filter_qd_used_sum.zero_()
             self._filter_keep_sum.zero_()
             self._filter_steps.zero_()
+        if getattr(self, "_dll_sim_steps", None) is not None:
+            self._dll_sim_q_sum.zero_()
+            self._dll_sim_q_max.zero_()
+            self._dll_sim_qd_sum.zero_()
+            self._dll_sim_qd_max.zero_()
+            self._dll_sim_steps.zero_()
+            self._dll_sim_qd_steps.zero_()
         if getattr(self, "_prev_action_valid", None) is not None:
             self._prev_action_valid.zero_()
         if getattr(self, "_cri_rewind_count", None) is not None:
@@ -988,10 +1026,14 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
     ):
         """CRI of the command that will be sent.
 
-        Rows that sent the DLL ``qd_cmd`` keep ``cri_next``. Other live rows,
-        and a result with no ``cri_next``, use one AtMotionState on that
-        velocity.
+        Rows that sent the DLL ``qd_cmd`` keep ``cri_next``. Training does
+        not call AtMotionState after that. Evaluation calls it on live rows
+        whose sent velocity is not ``qd_cmd``, including a 10% cut.
         """
+        if not bool(getattr(self, "_cri_post_recompute", True)):
+            return IsaaclabPickPlaceCubePlateEnv._dll_certificate_only(
+                cri_next, solve_rows, n, device
+            )
         dll_cri = None
         if cri_next is not None:
             dll_cri = torch.as_tensor(cri_next, device=device, dtype=torch.float32)
@@ -1033,6 +1075,48 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             cert = widened
         cert[rows] = cri_state[: int(rows.shape[0])].to(dtype=cert.dtype)
         return cert
+
+    @staticmethod
+    def _dll_certificate_only(cri_next, solve_rows, n: int, device):
+        """Keep ``cri_next`` on filtered rows. Do not call AtMotionState."""
+        if cri_next is None:
+            return None
+        dll_cri = torch.as_tensor(cri_next, device=device, dtype=torch.float32)
+        if dll_cri.numel() == 0:
+            return None
+        if dll_cri.dim() == 1:
+            dll_cri = dll_cri.unsqueeze(0)
+        dll_cri = dll_cri[:n].detach()
+        rows = torch.as_tensor(solve_rows, device=device).bool().reshape(-1)[:n]
+        cert = torch.zeros(
+            n, int(dll_cri.shape[-1]), device=device, dtype=torch.float32
+        )
+        cert[rows] = dll_cri[rows].to(dtype=cert.dtype)
+        return cert
+
+    @staticmethod
+    def _scale_over_limit_velocity(qd_sent, rows, cri, limit: float, scale: float):
+        """Multiply rows whose certificate peak is at or above ``limit``.
+
+        ``scale`` 0.1 is the deceleration. Rows under the limit and rows
+        the filter did not solve keep ``qd_sent``.
+        """
+        if cri is None or scale <= 0.0 or scale >= 1.0:
+            return qd_sent, torch.zeros(
+                int(qd_sent.shape[0]), dtype=torch.bool, device=qd_sent.device
+            )
+        peak = torch.as_tensor(cri, device=qd_sent.device, dtype=torch.float32)
+        if peak.dim() == 1:
+            peak = peak.unsqueeze(0)
+        peak = peak[: qd_sent.shape[0]].amax(dim=-1)
+        solved = torch.as_tensor(rows, device=qd_sent.device).bool().reshape(-1)
+        solved = solved[: qd_sent.shape[0]]
+        over = solved & (peak >= float(limit))
+        if not bool(over.any()):
+            return qd_sent, over
+        slowed = qd_sent.clone()
+        slowed[over] = slowed[over] * float(scale)
+        return slowed, over
 
     def _apply_enabled_cri_filter(self, actions, row_mask=None):
         """Send one constant-velocity step. The filter writes ``qd_cmd``.
@@ -1112,6 +1196,13 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
                 if cri_req.dim() == 1:
                     cri_req = cri_req.unsqueeze(0)
                 cri_req = cri_req[:n].detach()
+            qd_sent, _scaled = IsaaclabPickPlaceCubePlateEnv._scale_over_limit_velocity(
+                qd_sent,
+                solve_rows,
+                cri_next,
+                float(getattr(self, "_cri_limit", 0.96)),
+                float(getattr(self, "_cri_hard_scale", 0.0)),
+            )
         filtered = apply_filtered_arm_targets(
             act[:n], q[:n], qd_sent, self._cri_step_dt
         )
@@ -1130,8 +1221,8 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         self._cert_qd = qd_sent.detach()
         self._cert_rows = mask.detach()
         # cri_next is CRI(q + qd_cmd * dt, qd_cmd) from this run_cri_filter call.
-        # AtMotionState runs only when that field is absent, or on rows that
-        # sent a different velocity than the DLL command.
+        # Training keeps it. Evaluation calls AtMotionState when the sent
+        # velocity is not that qd_cmd, including the 10% cut.
         self._cert_cri = IsaaclabPickPlaceCubePlateEnv._certificate_from_dll(
             self,
             cri_next,
@@ -1183,6 +1274,87 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
                 full = full.unsqueeze(0)
         full[:n, :7] = torch.where(keep[:n].unsqueeze(-1), qd_w, full[:n, :7])
         obs["joint_vel"] = full
+
+    def _note_dll_sim_gap(self, obs, skip_ids=None) -> None:
+        """Compare the DLL command with the simulator joints before stamping.
+
+        ``q`` is ``q + qd_cmd * cri_step_dt`` and ``qd`` is ``qd_cmd``. The
+        observation here is still the PhysX state from this step.
+        """
+        steps = getattr(self, "_dll_sim_steps", None)
+        q_dll = getattr(self, "_cert_q", None)
+        qd_dll = getattr(self, "_cert_qd", None)
+        rows = getattr(self, "_cert_rows", None)
+        if (
+            steps is None
+            or q_dll is None
+            or qd_dll is None
+            or rows is None
+            or not isinstance(obs, dict)
+        ):
+            return
+        states = obs.get("states")
+        if states is None:
+            return
+        device = self.device
+        sim_q = states[:, :7].to(device=device, dtype=torch.float32)
+        n = min(int(sim_q.shape[0]), int(q_dll.shape[0]), int(steps.shape[0]))
+        keep = rows.to(device=device).reshape(-1)[:n]
+        if skip_ids is not None:
+            skip = torch.as_tensor(skip_ids, device=device).reshape(-1)
+            if int(skip.numel()) > 0:
+                keep = keep.clone()
+                keep[skip[skip < keep.shape[0]]] = False
+        if n == 0 or not bool(keep.any()):
+            return
+        dll_q = q_dll[:n].to(device=device, dtype=torch.float32)
+        dq = (dll_q - sim_q[:n]).abs()
+        q_mean = dq.mean(dim=-1)
+        q_max = dq.amax(dim=-1)
+        idx = torch.arange(n, device=device)
+        self._dll_sim_q_sum[idx] += torch.where(keep, q_mean, torch.zeros_like(q_mean))
+        self._dll_sim_q_max[idx] = torch.maximum(
+            self._dll_sim_q_max[idx],
+            torch.where(keep, q_max, torch.zeros_like(q_max)),
+        )
+        self._dll_sim_steps[idx] += keep.to(dtype=self._dll_sim_steps.dtype)
+        vel = obs.get("joint_vel")
+        if vel is None:
+            return
+        sim_qd = torch.as_tensor(vel, device=device, dtype=torch.float32)
+        if sim_qd.ndim == 1:
+            sim_qd = sim_qd.unsqueeze(0)
+        if int(sim_qd.shape[-1]) < 7 or int(sim_qd.shape[0]) < n:
+            return
+        dll_qd = qd_dll[:n].to(device=device, dtype=torch.float32)
+        dvd = (dll_qd - sim_qd[:n, :7]).abs()
+        qd_mean = dvd.mean(dim=-1)
+        qd_max = dvd.amax(dim=-1)
+        self._dll_sim_qd_sum[idx] += torch.where(
+            keep, qd_mean, torch.zeros_like(qd_mean)
+        )
+        self._dll_sim_qd_max[idx] = torch.maximum(
+            self._dll_sim_qd_max[idx],
+            torch.where(keep, qd_max, torch.zeros_like(qd_max)),
+        )
+        self._dll_sim_qd_steps[idx] += keep.to(dtype=self._dll_sim_qd_steps.dtype)
+
+    def _dll_sim_metrics(self) -> dict[str, torch.Tensor]:
+        """Episode mean and max of |DLL command − simulator joint|."""
+        steps = getattr(self, "_dll_sim_steps", None)
+        if steps is None or not bool((steps > 0).any()):
+            return {}
+        denom = steps.clamp_min(1.0)
+        out = {
+            "dll_sim_q_mae": self._dll_sim_q_sum / denom,
+            "dll_sim_q_max": self._dll_sim_q_max,
+        }
+        qd_steps = getattr(self, "_dll_sim_qd_steps", None)
+        if qd_steps is not None and bool((qd_steps > 0).any()):
+            qd_denom = qd_steps.clamp_min(1.0)
+            out["dll_sim_qd_mae"] = self._dll_sim_qd_sum / qd_denom
+            out["dll_sim_qd_max"] = self._dll_sim_qd_max
+        return out
 
     def _note_filter_speed(self, qd_req, qd_used, live) -> None:
         """Accumulate requested and sent joint speed for the eval metric."""
@@ -1294,6 +1466,7 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
 
             episode_info[ACTION_RATE_REWARD_KEY] = self._action_rate_sum.clone()
         episode_info.update(self._filter_speed_metrics())
+        episode_info.update(self._dll_sim_metrics())
         infos["episode"] = episode_info
         return infos
 
@@ -1356,9 +1529,9 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
     def _install_dll_physics_hook(self) -> None:
         """Write ``qd_cmd`` onto the arm before every physics substep.
 
-        The pose commit stays outside this hook. It runs once, after the
-        control step, so a decimation of several substeps still lands on
-        ``q + qd_cmd * dt``.
+        The fridge step does not call this. PhysX lives in the Kit
+        process, and that process commits the pose after its own step.
+        The helper remains for the unit test of the column write.
         """
         env = getattr(self, "env", None)
         sim = getattr(env, "sim", None)
@@ -1544,10 +1717,8 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         if torch.is_tensor(actions):
             actions_raw = actions.detach().clone()
         actions = self._apply_enabled_cri_filter(actions, row_mask=live)
-        self._install_dll_physics_hook()
 
         obs, step_reward, terminations, truncations, infos = self.env.step(actions)
-        self._commit_dll_arm_pose()
 
         terminations = terminations.clone()
         truncations = truncations.clone()
@@ -1581,6 +1752,7 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         cri_pre = None
         ovf = None
         if self._compute_cri:
+            self._note_dll_sim_gap(obs, skip_ids=isaac_reset_ids)
             self._stamp_certified_arm(obs, skip_ids=isaac_reset_ids)
             cri_pre = self._certified_cri()
             if int(isaac_reset_ids.numel()) > 0:
