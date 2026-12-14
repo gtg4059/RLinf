@@ -50,12 +50,10 @@ from .placement import arena_open_fridge_fridge_root_pos, arena_open_fridge_robo
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 _DEFAULT_ARENA_ASSETS = str(_REPO_ROOT / ".assets" / "isaaclab_arena")
 
-# Commands and CRI are 15 Hz. PhysX integrates eight 1/120 s substeps.
-# The filter and the joint-velocity observation use the commanded
-# velocity over 1/15 s, not the velocity inside a substep.
-_DROID_CONTROL_HZ = 15.0
-_ISAACLAB_DECIMATION = 8
-_ISAACLAB_SIM_DT = 1.0 / (_DROID_CONTROL_HZ * _ISAACLAB_DECIMATION)
+# One physics step per command. The step stays 1/120 s, so a 450-step
+# episode is 3.75 s. CRI still integrates the command over 1/15 s.
+_ISAACLAB_DECIMATION = 1
+_ISAACLAB_SIM_DT = 1.0 / 120.0
 
 
 def _resolve_arena_assets_root() -> str:

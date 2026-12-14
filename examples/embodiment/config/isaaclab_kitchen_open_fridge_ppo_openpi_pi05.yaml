@@ -93,7 +93,7 @@ env:
   group_name: "EnvGroup"
 
   train:
-    # 450 steps is 30s at 15 Hz. Two collects per update, 72 envs/GPU:
+    # 450 steps is 3.75 s at decimation 1 (sim_dt 1/120). Two collects per update, 72 envs/GPU:
     # 72*2*(450/15) = 4320 chunks/rank.
     rollout_epoch: 2
     # 72 envs/GPU. 1 visible GPU → 72. 8 GPUs → 576.
@@ -137,12 +137,10 @@ env:
       stand_height_m: 0.8
       robot_pos: [4.603651840801024, -1.4710035928444452, 0.8]
       robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-      # PhysX takes eight 1/120 s substeps per 15 Hz command.
-      # The CRI filter and the joint-velocity observation use the motor
-      # velocity commanded over that 1/15 s. Substep oscillation is not
-      # an input. Rewind reads the request CRI.
+      # One 1/120 s physics step per command. The command period is
+      # sim_dt, so 450 steps cover 3.75 s. CRI still integrates over 1/15 s.
       sim_dt: 0.0083333333
-      decimation: 8
+      decimation: 1
       cri_step_dt: 0.0666666667
       cri_filter: True
       cri_filter_enabled: True
@@ -224,7 +222,7 @@ env:
     enable_offload: true
     offload_policy: shutdown
     total_num_envs: 4
-    # 30s at 15 Hz, same horizon as train.
+    # 3.75 s at decimation 1, same horizon as train.
     max_episode_steps: 450
     max_steps_per_rollout_epoch: 450
     auto_reset: False
@@ -254,12 +252,10 @@ env:
       stand_height_m: 0.8
       robot_pos: [4.603651840801024, -1.4710035928444452, 0.8]
       robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-      # PhysX takes eight 1/120 s substeps per 15 Hz command.
-      # The CRI filter and the joint-velocity observation use the motor
-      # velocity commanded over that 1/15 s. Substep oscillation is not
-      # an input. Rewind reads the request CRI.
+      # One 1/120 s physics step per command. The command period is
+      # sim_dt, so 450 steps cover 3.75 s. CRI still integrates over 1/15 s.
       sim_dt: 0.0083333333
-      decimation: 8
+      decimation: 1
       cri_step_dt: 0.0666666667
       cri_filter: True
       cri_filter_enabled: True
