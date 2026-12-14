@@ -19,6 +19,7 @@ from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.filter import (
     abs_joint_to_qd_nom,
     apply_filtered_arm_targets,
     shift_cri_filter_obs,
+    write_arm_columns,
 )
 from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.constants import (
     CRI_OVF_TERM_PENALTY,
@@ -673,6 +674,98 @@ def test_time_penalty_sum_only_until_first_success():
     logs = time_episode_reward_logs(penalty_sum)
     # env0: steps 0-1 (success on step 1), env1: all 5 steps
     assert torch.allclose(logs[TIME_PENALTY_REWARD_KEY], torch.tensor([-0.002, -0.005]))
+
+
+def test_write_arm_columns_keeps_the_idle_row_and_the_gripper():
+    full = torch.zeros(2, 9)
+    full[1, 3] = 4.0
+    arm = torch.ones(2, 7)
+    rows = torch.tensor([True, False])
+    out = write_arm_columns(full, arm, rows, list(range(7)))
+    assert torch.equal(out[0, :7], torch.ones(7))
+    assert float(out[0, 8]) == 0.0
+    assert float(out[1, 3]) == 4.0
+
+
+def test_physics_hook_writes_velocity_then_commits_the_control_step():
+    """Each substep starts at qd_cmd. The pose is written once after the step."""
+    from types import SimpleNamespace
+
+    from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.env import (
+        IsaaclabPickPlaceCubePlateEnv,
+    )
+
+    class _View:
+        def __init__(self):
+            self.pos = torch.zeros(1, 9)
+            self.vel = torch.zeros(1, 9)
+            self.velocity_writes = 0
+
+        def get_dof_positions(self):
+            return self.pos
+
+        def get_dof_velocities(self):
+            return self.vel
+
+        def set_dof_positions(self, position, indices=None):
+            del indices
+            self.pos = position.clone()
+
+        def set_dof_velocities(self, velocity, indices=None):
+            del indices
+            self.vel = velocity.clone()
+            self.velocity_writes += 1
+
+    class _Robot:
+        joint_names = [f"panda_joint{i}" for i in range(1, 8)] + [
+            "panda_finger_joint1",
+            "panda_finger_joint2",
+        ]
+
+        def __init__(self):
+            self.root_physx_view = _View()
+            self._ALL_INDICES = slice(None)
+            self.targets = []
+
+        def set_joint_velocity_target(self, velocity):
+            self.targets.append(velocity.clone())
+
+    class _Sim:
+        def __init__(self):
+            self.forwards = 0
+            self.substeps = 0
+
+        def step(self, render=True):
+            del render
+            self.substeps += 1
+
+        def forward(self):
+            self.forwards += 1
+
+    robot = _Robot()
+    sim = _Sim()
+    q = torch.zeros(1, 7)
+    q[0, 0] = 0.2
+    qd = torch.zeros(1, 7)
+    qd[0, 0] = 0.3
+    host = IsaaclabPickPlaceCubePlateEnv.__new__(IsaaclabPickPlaceCubePlateEnv)
+    host.env = SimpleNamespace(sim=sim, scene={"robot": robot})
+    host._cert_q = q
+    host._cert_qd = qd
+    host._cert_rows = torch.tensor([True])
+    host._arm_physx_ids_cache = None
+    IsaaclabPickPlaceCubePlateEnv._install_dll_physics_hook(host)
+    for _ in range(4):
+        sim.step()
+        assert float(robot.root_physx_view.vel[0, 0]) == pytest.approx(0.3)
+        assert float(robot.root_physx_view.pos[0, 0]) == 0.0
+    assert sim.forwards == 0
+    IsaaclabPickPlaceCubePlateEnv._commit_dll_arm_pose(host)
+    assert float(robot.root_physx_view.pos[0, 0]) == pytest.approx(0.2)
+    assert float(robot.root_physx_view.vel[0, 0]) == pytest.approx(0.3)
+    assert float(robot.root_physx_view.pos[0, 7]) == 0.0
+    assert sim.forwards == 1
+    assert robot.root_physx_view.velocity_writes == 5
 
 
 def test_shift_cri_filter_obs_first_row_zero():

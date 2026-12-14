@@ -354,8 +354,9 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             init_params.get("gripper_keys", _DEFAULT_GRIPPER_KEYS)
         )
         # One run_cri_filter per command. The arm target is q + qd_cmd * dt.
-        # The next observation's arm pose, joint velocity, and CRI are that
-        # same prediction. Reset and the first observation stay at CRI 0.
+        # Before each physics substep the arm velocity is qd_cmd. After the
+        # control step the arm pose is that prediction. The observation that
+        # carries the pose also carries its certificate. Reset stays at CRI 0.
         self._compute_cri = bool(init_params.get("compute_cri", True))
         self._cri_filter = bool(init_params.get("cri_filter", True))
         self._cri_limit = float(init_params.get("cri_limit", 0.96))
@@ -1038,9 +1039,11 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
 
         ``q`` is the pose committed on the previous step. The request is
         ``clip((q_tgt - q) / dt)``. With the filter on, ``run_cri_filter``
-        replaces that velocity with ``qd_cmd``. The arm target is
-        ``q + qd_sent * dt``. Rows near the handle, and a filter that is
-        off, keep the clipped request. The gripper channel stays as written.
+        replaces that velocity with ``qd_cmd``. The arm target and the
+        pose written onto the arm are ``q + qd_sent * dt``. The velocity
+        written onto the arm is ``qd_sent``. Rows near the handle, and a
+        filter that is off, keep the clipped request. The gripper channel
+        stays as written.
         """
         self._cert_q = None
         self._cert_qd = None
@@ -1336,6 +1339,127 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         cri_out[ids.to(device=cri_out.device)] = 0
         return obs, cri_out, ids
 
+    def _arm_physx_ids(self, robot) -> list[int]:
+        """Column indices of the seven arm joints on this articulation."""
+        cached = getattr(self, "_arm_physx_ids_cache", None)
+        if cached is not None:
+            return cached
+        names = list(getattr(robot, "joint_names", []))
+        ids = [
+            i
+            for i, name in enumerate(names)
+            if str(name).startswith("panda_joint")
+        ][:7]
+        self._arm_physx_ids_cache = ids
+        return ids
+
+    def _install_dll_physics_hook(self) -> None:
+        """Write ``qd_cmd`` onto the arm before every physics substep.
+
+        The pose commit stays outside this hook. It runs once, after the
+        control step, so a decimation of several substeps still lands on
+        ``q + qd_cmd * dt``.
+        """
+        env = getattr(self, "env", None)
+        sim = getattr(env, "sim", None)
+        if sim is None or getattr(sim, "_rlinf_dll_owner", None) is self:
+            return
+        original = sim.step
+        owner = self
+
+        def step(render: bool = True):
+            IsaaclabPickPlaceCubePlateEnv._write_dll_arm_velocity(owner)
+            original(render=render)
+
+        sim.step = step
+        sim._rlinf_dll_owner = self
+
+    def _dll_arm_state(self):
+        """Robot, arm joint ids, and the live certificate for this command."""
+        env = getattr(self, "env", None)
+        scene = getattr(env, "scene", None)
+        if scene is None:
+            return None
+        try:
+            robot = scene["robot"]
+        except (KeyError, TypeError):
+            return None
+        q = getattr(self, "_cert_q", None)
+        qd = getattr(self, "_cert_qd", None)
+        rows = getattr(self, "_cert_rows", None)
+        if q is None or qd is None or rows is None:
+            return None
+        ids = self._arm_physx_ids(robot)
+        if len(ids) < 7:
+            return None
+        return robot, ids, q, qd, rows
+
+    def _write_physx_dofs(self, robot, position, velocity) -> None:
+        """Write DOF state without the joint-state path that clears CRI."""
+        view = getattr(robot, "root_physx_view", None)
+        if view is None:
+            return
+        indices = getattr(robot, "_ALL_INDICES", None)
+        if indices is None:
+            view.set_dof_positions(position)
+            view.set_dof_velocities(velocity)
+        else:
+            view.set_dof_positions(position, indices)
+            view.set_dof_velocities(velocity, indices)
+
+    def _write_dll_arm_velocity(self) -> None:
+        """Put ``qd_cmd`` on the arm so this substep integrates that velocity."""
+        state = self._dll_arm_state()
+        if state is None:
+            return
+        from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.filter import (
+            write_arm_columns,
+        )
+
+        robot, ids, _q, qd, rows = state
+        view = getattr(robot, "root_physx_view", None)
+        if view is None or not hasattr(view, "get_dof_velocities"):
+            return
+        vel = write_arm_columns(view.get_dof_velocities(), qd, rows, ids)
+        indices = getattr(robot, "_ALL_INDICES", None)
+        if indices is None:
+            view.set_dof_velocities(vel)
+        else:
+            view.set_dof_velocities(vel, indices)
+        if hasattr(robot, "set_joint_velocity_target"):
+            live = torch.nonzero(rows.reshape(-1)[: qd.shape[0]], as_tuple=False)
+            live = live.reshape(-1)
+            if int(live.numel()) > 0:
+                arm = qd[live].to(dtype=torch.float32)
+                try:
+                    robot.set_joint_velocity_target(arm, joint_ids=ids, env_ids=live)
+                except TypeError:
+                    robot.set_joint_velocity_target(arm)
+
+    def _commit_dll_arm_pose(self) -> None:
+        """Overwrite the arm with ``q + qd_cmd * dt`` and velocity ``qd_cmd``."""
+        state = self._dll_arm_state()
+        if state is None:
+            return
+        from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.filter import (
+            write_arm_columns,
+        )
+
+        robot, ids, q, qd, rows = state
+        view = getattr(robot, "root_physx_view", None)
+        if (
+            view is None
+            or not hasattr(view, "get_dof_positions")
+            or not hasattr(view, "get_dof_velocities")
+        ):
+            return
+        pos = write_arm_columns(view.get_dof_positions(), q, rows, ids)
+        vel = write_arm_columns(view.get_dof_velocities(), qd, rows, ids)
+        self._write_physx_dofs(robot, pos, vel)
+        sim = getattr(self.env, "sim", None)
+        if sim is not None and hasattr(sim, "forward"):
+            sim.forward()
+
     def step(self, actions=None, auto_reset=True):
         from rlinf.envs.isaaclab.tasks.pick_place_cube_plate.cri.rewards import (
             accumulate_cri_episode_reward,
@@ -1420,8 +1544,10 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         if torch.is_tensor(actions):
             actions_raw = actions.detach().clone()
         actions = self._apply_enabled_cri_filter(actions, row_mask=live)
+        self._install_dll_physics_hook()
 
         obs, step_reward, terminations, truncations, infos = self.env.step(actions)
+        self._commit_dll_arm_pose()
 
         terminations = terminations.clone()
         truncations = truncations.clone()
@@ -1704,9 +1830,15 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         if (not hold_after_done) and int(gap_ids.numel()) > 0:
             self._post_success_gap[gap_ids.to(device=self.device)] = True
         if cri_pre is not None:
+            # The pose in this observation is the command that this CRI
+            # certifies. The next action reads the two together.
+            if isinstance(obs, dict):
+                obs["cri"] = cri_pre.detach().clone()
             self._store_cri_pre(cri_pre)
             if int(post_reset_ids.numel()) > 0:
                 zero_rows(self._cri_obs_cache, post_reset_ids)
+                if isinstance(obs, dict) and obs.get("cri") is not None:
+                    zero_rows(obs["cri"], post_reset_ids)
         self._elapsed_steps += 1
         truncations = (self.elapsed_steps >= self.cfg.max_episode_steps) | truncations
         step_reward = self._apply_timeout_failure_penalty(step_reward, truncations)

@@ -16,7 +16,10 @@
 
 - One ``run_cri_filter(q, qd_RL)`` per tick. The arm command is ``qd_cmd``.
 - The next pose is ``q + qd_cmd * dt`` and the next velocity is ``qd_cmd``.
-- Policy CRI is ``CRI(q + qd_cmd * dt, qd_cmd)`` from ``AtMotionState``.
+- That pair is written onto the arm before the physics step and again after
+  the control step, so the simulated joints are the DLL inputs.
+- The observation that carries this pose also carries its certificate
+  ``CRI(q + qd_cmd * dt, qd_cmd)``. The next action reads that one pair.
 - Time-scale ``s`` is not used. ``delta = ||qd_cmd - qd_RL||``.
 """
 
@@ -154,6 +157,36 @@ def shift_cri_filter_obs(
         if extra_obs is not None:
             extra_obs[1:] = extra_arr[:-1]
     return cri_obs, extra_obs
+
+
+def write_arm_columns(
+    full: torch.Tensor,
+    arm: torch.Tensor,
+    rows: torch.Tensor,
+    joint_ids,
+) -> torch.Tensor:
+    """Copy ``arm`` into ``full`` on the arm joints of the live rows.
+
+    Args:
+        full: All-DOF position or velocity, ``(N, dof)``.
+        arm: Arm values, ``(N, 7)``.
+        rows: Live-row mask, ``(N,)``.
+        joint_ids: Column indices of the seven arm joints.
+
+    Returns:
+        A copy of ``full`` with those columns replaced on live rows.
+    """
+    out = full.clone()
+    ids = [int(i) for i in joint_ids]
+    if len(ids) == 0:
+        return out
+    n = min(int(out.shape[0]), int(arm.shape[0]), int(rows.reshape(-1).shape[0]))
+    if n == 0:
+        return out
+    keep = rows.reshape(-1)[:n].to(device=out.device).unsqueeze(-1)
+    src = arm[:n].to(device=out.device, dtype=out.dtype)
+    out[:n, ids] = torch.where(keep, src, out[:n, ids])
+    return out
 
 
 def command_delta(qd_cmd: np.ndarray | None, qd_rl: np.ndarray) -> np.ndarray:
