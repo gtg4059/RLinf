@@ -143,6 +143,9 @@ def main() -> int:
                 _send(
                     {
                         "cri_pre": np.asarray(result["cri_pre"], dtype=np.float32),
+                        "cri_next": None
+                        if result.get("cri_next") is None
+                        else np.asarray(result["cri_next"], dtype=np.float32),
                         "qd_cmd": np.asarray(result["qd_cmd"], dtype=np.float32),
                         "delta": np.asarray(result["delta"], dtype=np.float32),
                         "cri_limit": float(result["cri_limit"]),

@@ -47,11 +47,12 @@ init_params:
   # Isaac Lab init_state.rot is wxyz. +90 deg yaw aims converted DROID cams
   # at the fridge door (+Y). Identity looks along +X, away from the door.
   robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-  # One physics step per command, matching Isaac Lab CRI-F.
-  sim_dt: 0.0666666667
-  decimation: 1
-  # IsaacLab CRI-F: one run_cri_filter per command. The next observation
-  # is the pose written to PhysX, q + qd_cmd * dt and qd_cmd.
+  # Eight 1/120 s PhysX substeps per 15 Hz command.
+  sim_dt: 0.0083333333
+  decimation: 8
+  # One run_cri_filter per command. Its velocity is the motor command
+  # over cri_step_dt (1/15 s), not the PhysX velocity inside a substep.
+  # The next observation is q + qd_cmd * cri_step_dt and qd_cmd.
   # OpenPI CRI tokens are that prediction (reset/first obs = 0).
   compute_cri: True
   cri_filter: True

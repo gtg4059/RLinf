@@ -659,12 +659,10 @@ class IsaaclabOpenFridgeKitchenEnv(IsaaclabPickPlaceCubePlateEnv):
         openness = self._last_door_openness.to(
             device=step_reward.device, dtype=step_reward.dtype
         ).reshape(-1)
-        if (
-            self._success_bonus != 0.0
-            or self._door_progress_weight != 0.0
-            or reach_bonus != 0.0
-            or handle_weight != 0.0
-        ):
+        # The open-door bonus below is the training reward. Progress is a
+        # separate shaping term. With weight 0, 0 * NaN openness is still
+        # NaN and would replace the +1 for the rest of the episode.
+        if self._door_progress_weight != 0.0:
             self._ensure_door_reward_state()
             progress, new_paid = capped_progress_reward(
                 self._door_openness_prev,
@@ -675,25 +673,26 @@ class IsaaclabOpenFridgeKitchenEnv(IsaaclabPickPlaceCubePlateEnv):
             )
             progress = torch.where(live, progress, torch.zeros_like(progress))
             new_paid = torch.where(live, new_paid, self._door_progress_paid)
-            if reach_bonus != 0.0:
-                already_reached = self.reach_once.to(device=live.device).reshape(-1)
-                newly_reached = (
-                    door_reached_from_rest(openness) & ~already_reached & live
-                )
-                door_open = reach_bonus * newly_reached.to(dtype=step_reward.dtype)
-                step_reward = step_reward + door_open
-                door_open_sum = getattr(self, "_door_open_bonus_sum", None)
-                if door_open_sum is not None:
-                    door_open_sum.add_(
-                        door_open.to(
-                            dtype=door_open_sum.dtype, device=door_open_sum.device
-                        )
-                    )
             self._door_progress_paid = new_paid
             self._door_openness_prev = torch.where(
                 live, openness, self._door_openness_prev
             )
             step_reward = step_reward + progress.to(dtype=step_reward.dtype)
+        if reach_bonus != 0.0:
+            already_reached = self.reach_once.to(device=live.device).reshape(-1)
+            newly_reached = (
+                door_reached_from_rest(openness) & ~already_reached & live
+            )
+            door_open = reach_bonus * newly_reached.to(dtype=step_reward.dtype)
+            step_reward = step_reward + door_open
+            door_open_sum = getattr(self, "_door_open_bonus_sum", None)
+            if door_open_sum is not None:
+                door_open_sum.add_(
+                    door_open.to(
+                        dtype=door_open_sum.dtype, device=door_open_sum.device
+                    )
+                )
+        if handle_weight != 0.0:
             step_reward = step_reward + self._handle_approach_step(openness, live)
         step_reward = step_reward + self._door_openness_level_step(openness, live)
         step_reward = step_reward + self._ee_bar_distance_step(live)
@@ -978,6 +977,15 @@ class IsaaclabOpenFridgeKitchenEnv(IsaaclabPickPlaceCubePlateEnv):
         decimation = getattr(self.cfg.init_params, "decimation", None)
         stand_height_m = self._stand_height_m
         isaac_success_termination = self._isaac_success_termination
+        # Copy config into locals. The nested factory is cloudpickled into
+        # the Kit process. Closing over ``self`` would also pickle the CRI
+        # solver's CoreService, which cannot cross a process boundary.
+        robot_pos = getattr(self.cfg.init_params, "robot_pos", None)
+        robot_rot = getattr(self.cfg.init_params, "robot_rot", None)
+        if robot_pos is not None:
+            robot_pos = tuple(robot_pos)
+        if robot_rot is not None:
+            robot_rot = tuple(robot_rot)
 
         def make_env_isaaclab():
             import os
@@ -1050,12 +1058,10 @@ class IsaaclabOpenFridgeKitchenEnv(IsaaclabPickPlaceCubePlateEnv):
                 arena_root, stand_height_m=stand_height_m
             )
             isaac_env_cfg.scene.robot.spawn.usd_path = composed
-            robot_pos = getattr(self.cfg.init_params, "robot_pos", None)
-            robot_rot = getattr(self.cfg.init_params, "robot_rot", None)
             if robot_pos is not None:
-                isaac_env_cfg.scene.robot.init_state.pos = tuple(robot_pos)
+                isaac_env_cfg.scene.robot.init_state.pos = robot_pos
             if robot_rot is not None:
-                isaac_env_cfg.scene.robot.init_state.rot = tuple(robot_rot)
+                isaac_env_cfg.scene.robot.init_state.rot = robot_rot
 
             if not isaac_success_termination:
                 from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.door_reward import (

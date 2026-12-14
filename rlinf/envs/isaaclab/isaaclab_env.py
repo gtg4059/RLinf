@@ -13,13 +13,19 @@
 # limitations under the License.
 
 import copy
+import logging
 from typing import Optional
 
 import gymnasium as gym
 import torch
 from omegaconf import open_dict
 
-from rlinf.envs.isaaclab.venv import SubProcIsaacLabEnv
+from rlinf.envs.isaaclab.venv import (
+    SubProcIsaacLabEnv,
+    release_process_cuda_cache,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class IsaaclabBaseEnv(gym.Env):
@@ -46,8 +52,18 @@ class IsaaclabBaseEnv(gym.Env):
         self.total_num_processes = total_num_processes
         self.worker_info = worker_info
         self.video_cfg = cfg.video_cfg
-        self._init_isaaclab_env()
-        self.device = self.env.device()
+        # shutdown: exit the Kit process after eval. cuda_cache: keep the
+        # Kit and return unused CUDA blocks before the actor update.
+        self._offload_policy = str(cfg.get("offload_policy", "keep"))
+        self._kit_released = False
+        if self._offload_policy == "shutdown":
+            # The next reset launches the Kit. Skipping it here leaves the
+            # eval process off the GPU through worker startup and training.
+            self.env = None
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            self._init_isaaclab_env()
+            self.device = self.env.device()
 
         self.task_description = cfg.init_params.task_description
         self._is_start = True  # if this is first time for simulator
@@ -64,10 +80,48 @@ class IsaaclabBaseEnv(gym.Env):
     def _make_env_function(self):
         raise NotImplementedError
 
-    def _init_isaaclab_env(self):
+    def _init_isaaclab_env(self, warmup_reset: bool = True):
         env_fn = self._make_env_function()
         self.env = SubProcIsaacLabEnv(env_fn)
-        self.env.reset(seed=self.seed)
+        if getattr(self, "device", None) is not None:
+            self.env.set_result_device(self.device)
+        if warmup_reset:
+            self.env.reset(seed=self.seed)
+
+    def _ensure_kit(self) -> None:
+        """Start the Kit process when a previous offload has exited it."""
+        if self.env is not None and self.env.is_alive():
+            return
+        self._init_isaaclab_env(warmup_reset=False)
+        self._kit_released = False
+        logger.info("Isaac Lab Kit process started")
+
+    def offload(self) -> None:
+        """Free GPU memory held for this env before the actor update.
+
+        ``offload_policy: shutdown`` exits the Kit process. The next
+        ``reset`` launches it again. ``offload_policy: cuda_cache`` leaves
+        the scene in place and returns unused CUDA cache blocks.
+        """
+        if self._offload_policy == "shutdown":
+            self._shutdown_kit()
+            return
+        if self._offload_policy == "cuda_cache":
+            self._release_cuda_cache()
+
+    def _shutdown_kit(self) -> None:
+        if self.env is not None:
+            self.env.close()
+            self.env = None
+            logger.info("Isaac Lab Kit process shut down")
+        self._kit_released = True
+        release_process_cuda_cache()
+
+    def _release_cuda_cache(self) -> None:
+        if self.env is not None and self.env.is_alive():
+            self.env.empty_cuda_cache()
+        release_process_cuda_cache()
+        logger.info("Isaac Lab CUDA cache released")
 
     def _init_metrics(self):
         self.success_once = torch.zeros(self.num_envs, dtype=bool).to(self.device)
@@ -107,6 +161,7 @@ class IsaaclabBaseEnv(gym.Env):
         seed: Optional[int] = None,
         env_ids: Optional[torch.Tensor] = None,
     ):
+        self._ensure_kit()
         if env_ids is None:
             obs, _ = self.env.reset(seed=seed)
         else:

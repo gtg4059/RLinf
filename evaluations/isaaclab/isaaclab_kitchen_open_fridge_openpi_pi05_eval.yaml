@@ -99,8 +99,8 @@ env:
       cri_penalty_limit: 0.96
       cri_ovf_termination_enabled: False
       time_penalty_weight: 0.0
-      sim_dt: 0.0666666667
-      decimation: 1
+      sim_dt: 0.0083333333
+      decimation: 8
       table_cam:
         height: 720
         width: 1280
@@ -152,8 +152,8 @@ env:
       cri_penalty_weight: 0.0
       cri_penalty_limit: 0.96
       time_penalty_weight: 0.0
-      sim_dt: 0.0666666667
-      decimation: 1
+      sim_dt: 0.0083333333
+      decimation: 8
       table_cam:
         height: 720
         width: 1280

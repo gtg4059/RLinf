@@ -1654,3 +1654,44 @@ def test_closed_hinge_skips_the_success_step_and_restarts():
     nxt = env._closed_hinge_step(live, torch.tensor([False, False]))
     assert nxt[0].item() == pytest.approx(-0.00025)
     assert nxt[1].item() == pytest.approx(-0.00025)
+
+
+def test_kitchen_kit_factory_does_not_close_over_the_env():
+    """The Kit spawn pickles the factory. ``self`` would carry CoreService."""
+    import ast
+    import textwrap
+
+    src = textwrap.dedent(
+        inspect.getsource(IsaaclabOpenFridgeKitchenEnv._make_env_function)
+    )
+    tree = ast.parse(src)
+    nested = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "make_env_isaaclab"
+    ]
+    assert len(nested) == 1
+    captured = [
+        node.id
+        for node in ast.walk(nested[0])
+        if isinstance(node, ast.Name) and node.id == "self"
+    ]
+    assert captured == []
+
+
+def test_arm_target_ramps_over_the_physics_substeps():
+    """A 15 Hz target is split across 8 physics steps. The last step is the target."""
+    from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (
+        ramp_joint_target,
+    )
+
+    q0 = torch.zeros(1, 7)
+    target = torch.zeros(1, 7)
+    target[0, 0] = 0.16
+    first = ramp_joint_target(q0, target, substep=1, decimation=8)
+    mid = ramp_joint_target(q0, target, substep=4, decimation=8)
+    last = ramp_joint_target(q0, target, substep=8, decimation=8)
+    assert first[0, 0].item() == pytest.approx(0.02)
+    assert mid[0, 0].item() == pytest.approx(0.08)
+    assert last[0, 0].item() == pytest.approx(0.16)
+    assert torch.equal(last, target)

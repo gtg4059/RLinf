@@ -39,6 +39,27 @@ from .ipc import pickle_recv as _pickle_recv
 from .ipc import pickle_send as _pickle_send
 from .postprocess import apply_cri_zero_vel_filter, clamp_cri
 
+# Isaac Lab ``_cri_dll_qd``: exact zeros are not a DLL input. The arm command
+# stays the unfloored tensor.
+_DLL_QD_FLOOR = 1.0e-10
+
+
+def dll_qd(qd: torch.Tensor) -> torch.Tensor:
+    """Joint velocity handed to the CRI DLL.
+
+    Each element keeps its sign. Absolute values below 1e-10 become 1e-10.
+    The tensor that drives the robot is left unchanged.
+    """
+    floor = qd.new_tensor(_DLL_QD_FLOOR)
+    return torch.where(qd.abs() < floor, torch.copysign(floor, qd), qd)
+
+
+def _dll_qd_batch(qd: torch.Tensor, batch: int) -> torch.Tensor:
+    """Floor the live rows. Padded rows stay zero."""
+    out = qd.clone()
+    out[:batch] = dll_qd(qd[:batch])
+    return out
+
 logger = logging.getLogger(__name__)
 
 
@@ -740,6 +761,9 @@ class _CriSubprocessClient:
             "enabled": bool(reply.get("enabled", True)),
             "impact_jacobian": reply.get("impact_jacobian"),
             "impact_dir": reply.get("impact_dir"),
+            "cri_next": None
+            if reply.get("cri_next") is None
+            else np.asarray(reply["cri_next"], dtype=np.float32),
         }
 
     def close(self) -> None:
@@ -889,7 +913,7 @@ class CriSolver:
         )
         if rounds > 0:
             q0 = torch.zeros(self.batch_size, self.num_joints, dtype=torch.float64, device=self.device)
-            qd0 = torch.zeros_like(q0)
+            qd0 = dll_qd(torch.zeros_like(q0))
             for _ in range(rounds):
                 if self._cri_filter:
                     self._solver.run_cri_filter(q0.contiguous(), qd0.contiguous())
@@ -1016,8 +1040,9 @@ class CriSolver:
     ) -> np.ndarray | torch.Tensor:
         q_in, qd_in, batch = self._pad_batch(q, qd)
         qd_t = qd_in[:batch]
+        qd_dll = _dll_qd_batch(qd_in, batch)
         cri_gpu = self._solver.RunSolver_CUDA_CRI_AtMotionState(
-            q_in.contiguous(), qd_in.contiguous()
+            q_in.contiguous(), qd_dll.contiguous()
         )
         torch.cuda.synchronize(self.device)
         if cri_gpu is None:
@@ -1078,6 +1103,7 @@ class CriSolver:
             "enabled": self._filter_enabled,
             "impact_jacobian": None,
             "impact_dir": None,
+            "cri_next": None,
         }
 
     def run_cri_filter(
@@ -1108,9 +1134,11 @@ class CriSolver:
                 return self._passthrough_cri_filter(qd_np, batch)
 
         q_in, qd_in, batch = self._pad_batch(q, qd)
+        qd_dll = _dll_qd_batch(qd_in, batch)
         try:
-            result = self._solver.run_cri_filter(q_in.contiguous(), qd_in.contiguous())
-            torch.cuda.synchronize(self.device)
+            result = self._solver.run_cri_filter(q_in.contiguous(), qd_dll.contiguous())
+            if str(self.device).startswith("cuda"):
+                torch.cuda.synchronize(self.device)
         except Exception as exc:
             if not _is_linalg_inv_failure(exc):
                 raise
@@ -1130,6 +1158,14 @@ class CriSolver:
             cri_t = cri_pre
         cri_t = self._fit_cri_width(cri_t, batch)
         cri_np = clamp_cri(cri_t.float()).detach().cpu().numpy().astype(np.float32, copy=False)
+        cri_next_np = None
+        cri_next_raw = result.get("cri_next") if isinstance(result, dict) else None
+        if isinstance(cri_next_raw, np.ndarray):
+            cri_next_raw = torch.from_numpy(np.asarray(cri_next_raw)).to(device=self.device)
+        if isinstance(cri_next_raw, torch.Tensor) and cri_next_raw.numel() > 0:
+            cri_next_np = (
+                self._fit_cri_width(cri_next_raw, batch).detach().cpu().numpy().astype(np.float32, copy=False)
+            )
 
         def _as_float(key: str, default: float) -> float:
             value = result.get(key, default)
@@ -1169,6 +1205,7 @@ class CriSolver:
 
         return {
             "cri_pre": cri_np,
+            "cri_next": cri_next_np,
             "qd_cmd": qd_cmd,
             "delta": delta,
             "cri_limit": _as_float("cri_limit", self._cri_limit),

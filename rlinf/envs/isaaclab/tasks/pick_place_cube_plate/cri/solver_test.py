@@ -348,6 +348,72 @@ class _OtherBoom:
         raise RuntimeError("CUDA out of memory")
 
 
+def test_run_cri_filter_floors_dll_velocity_and_keeps_cri_next():
+    """The DLL sees the 1e-10 floor. cri_next and qd_cmd stay the library values."""
+    import numpy as np
+    import torch
+
+    from .solver import dll_qd
+
+    tiny = torch.tensor([[0.0, -1.0e-12, 0.2]])
+    floored = dll_qd(tiny)
+    assert float(floored[0, 0]) == pytest.approx(1.0e-10)
+    assert float(floored[0, 1]) == pytest.approx(-1.0e-10)
+    assert float(floored[0, 2]) == pytest.approx(0.2)
+
+    class _Native:
+        def run_cri_filter(self, q, qd):
+            self.qd = qd.detach().clone()
+            cmd = torch.zeros_like(qd)
+            cmd[:, 0] = 0.4
+            n = int(q.shape[0])
+            return {
+                "cri_pre": torch.full((n, NUM_CRI_POINTS), 0.2),
+                "cri_next": torch.full((n, NUM_CRI_POINTS), 0.55),
+                "qd_cmd": cmd,
+                "cri_limit": 0.96,
+                "cbf_alpha": 0.02,
+                "approach_limit": 0.9408,
+                "enabled": True,
+            }
+
+    solver = _bare_cri_solver(batch_size=2)
+    native = _Native()
+    solver._solver = native
+    q = np.zeros((1, 7), dtype=np.float64)
+    qd = np.zeros((1, 7), dtype=np.float64)
+    qd[0, 0] = 0.0
+    qd[0, 1] = 0.3
+    result = solver.run_cri_filter(q, qd)
+    assert float(native.qd[0, 0]) == pytest.approx(1.0e-10)
+    assert float(native.qd[0, 1]) == pytest.approx(0.3)
+    assert float(native.qd[1, 0]) == pytest.approx(0.0)
+    np.testing.assert_allclose(result["cri_next"][0], np.full(NUM_CRI_POINTS, 0.55))
+    np.testing.assert_allclose(result["qd_cmd"][0, 0], np.float32(0.4))
+    np.testing.assert_allclose(result["qd_cmd"][0, 1], np.float32(0.0))
+
+
+def test_ipc_filter_reply_keeps_cri_next():
+    import numpy as np
+
+    from .solver import _CriSubprocessClient
+
+    client = object.__new__(_CriSubprocessClient)
+    reply = {
+        "cri_pre": np.full((1, NUM_CRI_POINTS), 0.2, dtype=np.float32),
+        "cri_next": np.full((1, NUM_CRI_POINTS), 0.55, dtype=np.float32),
+        "qd_cmd": np.zeros((1, 7), dtype=np.float32),
+        "delta": np.zeros((1,), dtype=np.float32),
+        "cri_limit": 0.96,
+        "cbf_alpha": 0.02,
+        "approach_limit": 0.9408,
+        "enabled": True,
+    }
+    client._call = lambda payload: reply
+    out = client.run_cri_filter(np.zeros((1, 7)), np.zeros((1, 7)))
+    np.testing.assert_allclose(out["cri_next"], reply["cri_next"])
+
+
 def test_run_cri_filter_warns_and_passthrough_on_linalg_inv(caplog):
     import numpy as np
 

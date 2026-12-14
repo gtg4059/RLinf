@@ -50,10 +50,12 @@ from .placement import arena_open_fridge_fridge_root_pos, arena_open_fridge_robo
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 _DEFAULT_ARENA_ASSETS = str(_REPO_ROOT / ".assets" / "isaaclab_arena")
 
-# Isaac Lab CRI-F: one physics step per command, both 1/15 s.
+# Commands and CRI are 15 Hz. PhysX integrates eight 1/120 s substeps.
+# The filter and the joint-velocity observation use the commanded
+# velocity over 1/15 s, not the velocity inside a substep.
 _DROID_CONTROL_HZ = 15.0
-_ISAACLAB_DECIMATION = 1
-_ISAACLAB_SIM_DT = 1.0 / _DROID_CONTROL_HZ
+_ISAACLAB_DECIMATION = 8
+_ISAACLAB_SIM_DT = 1.0 / (_DROID_CONTROL_HZ * _ISAACLAB_DECIMATION)
 
 
 def _resolve_arena_assets_root() -> str:
@@ -266,7 +268,11 @@ class OpenFridgeKitchenSceneCfg(InteractiveSceneCfg):
 
 @configclass
 class ActionsCfg:
-    """Arena ``DroidAbsoluteJointPositionActionsCfg``."""
+    """Arena ``DroidAbsoluteJointPositionActionsCfg``.
+
+    The arm PD tracks the 15 Hz target over the physics substeps. PhysX
+    joint state is not overwritten after a contact solve.
+    """
 
     arm_action: mdp.CommitAbsoluteJointPositionActionCfg = (
         mdp.CommitAbsoluteJointPositionActionCfg(
@@ -401,6 +407,9 @@ class OpenFridgeKitchenEnvCfg(ManagerBasedRLEnvCfg):
         self.episode_length_s = 10.0
         self.sim.dt = _ISAACLAB_SIM_DT
         self.sim.render_interval = self.decimation
+        # Default 5 * 2**15 = 163840. 72 Lightwheel kitchens asked for
+        # about 189000 contact patches and PhysX dropped the rest.
+        self.sim.physx.gpu_max_rigid_patch_count = 2**20
         # Look at the fridge, not the default one-wall kitchen midpoint.
         self.viewer.eye = (4.60, -5.5, 1.5)
         self.viewer.lookat = (4.60, -1.4, 0.9)

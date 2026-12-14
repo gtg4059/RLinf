@@ -23,6 +23,21 @@ from .spawn_rewind import rewind_robot_to_spawn
 from .utils import CloudpickleWrapper
 
 
+def release_process_cuda_cache() -> None:
+    """Return this process's unused CUDA cache blocks to the driver.
+
+    The Kit scene and PhysX allocations stay resident. Blocks the caching
+    allocator is only holding become available to other processes on the GPU.
+    """
+    import gc
+
+    gc.collect()
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
 def nested_to_device(value: Any, device: torch.device | str | None) -> Any:
     """Move nested tensors to ``device``. ``None`` means CPU (no CUDA IPC)."""
     if value is None:
@@ -82,6 +97,9 @@ def _torch_worker(
                 input_action = nested_to_device(action_queue.get(), device)
                 step_result = isaac_env.step(input_action)
                 obs_queue.put(nested_to_device(step_result, None))
+            elif cmd == "empty_cuda_cache":
+                release_process_cuda_cache()
+                child_remote.send(True)
             elif cmd == "close":
                 isaac_env.close()
                 child_remote.close()
@@ -146,10 +164,48 @@ class SubProcIsaacLabEnv:
         env_step_result = self.obs_queue.get()
         return nested_to_device(env_step_result, self._device)
 
+    def is_alive(self) -> bool:
+        process = self.isaac_lab_process
+        return process is not None and process.is_alive()
+
+    def set_result_device(self, device: torch.device | str) -> None:
+        """Place step and reset tensors on ``device`` in this process."""
+        self._device = torch.device(device)
+
+    def empty_cuda_cache(self) -> None:
+        """Ask the Kit process to return unused CUDA cache blocks."""
+        if not self.is_alive():
+            return
+        self.parent_remote.send("empty_cuda_cache")
+        if not self.parent_remote.poll(120):
+            raise TimeoutError("Isaac Lab CUDA cache release timed out")
+        self.parent_remote.recv()
+
     def close(self):
-        self.parent_remote.send("close")
-        self.isaac_lab_process.join()
-        self.isaac_lab_process.terminate()
+        """Stop the Kit process so its GPU memory returns to the driver."""
+        process = self.isaac_lab_process
+        if process is not None and process.is_alive():
+            try:
+                self.parent_remote.send("close")
+            except (BrokenPipeError, OSError):
+                pass
+            process.join(timeout=120)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=10)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=10)
+        self.isaac_lab_process = None
+        for queue in (self.action_queue, self.obs_queue, self.reset_idx):
+            try:
+                queue.close()
+            except (BrokenPipeError, OSError):
+                pass
+        try:
+            self.parent_remote.close()
+        except OSError:
+            pass
 
     def device(self):
         self.parent_remote.send("device")

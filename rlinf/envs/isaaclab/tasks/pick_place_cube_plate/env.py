@@ -973,6 +973,66 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         """
         return torch.zeros(int(n), dtype=torch.bool, device=device)
 
+    def _certificate_from_dll(
+        self,
+        cri_next,
+        qd_sent,
+        qd_lib,
+        qd_from_filter: bool,
+        solve_rows,
+        mask,
+        q_next,
+        n: int,
+        device,
+    ):
+        """CRI of the command that will be sent.
+
+        Rows that sent the DLL ``qd_cmd`` keep ``cri_next``. Other live rows,
+        and a result with no ``cri_next``, use one AtMotionState on that
+        velocity.
+        """
+        dll_cri = None
+        if cri_next is not None:
+            dll_cri = torch.as_tensor(cri_next, device=device, dtype=torch.float32)
+            if dll_cri.numel() == 0:
+                dll_cri = None
+            else:
+                if dll_cri.dim() == 1:
+                    dll_cri = dll_cri.unsqueeze(0)
+                dll_cri = dll_cri[:n].detach()
+        from_dll = torch.zeros(n, dtype=torch.bool, device=device)
+        if dll_cri is not None and qd_from_filter and isinstance(qd_lib, torch.Tensor):
+            qd_cmp = qd_lib[:n, :7]
+            if qd_cmp.shape == qd_sent.shape:
+                from_dll = torch.all(qd_sent == qd_cmp, dim=-1) & solve_rows.to(device)
+        need_state = mask.to(device) & ~from_dll
+        cert = None
+        if dll_cri is not None and bool(from_dll.any()):
+            cert = torch.zeros(
+                n, int(dll_cri.shape[-1]), device=device, dtype=torch.float32
+            )
+            cert[from_dll] = dll_cri[from_dll].to(dtype=cert.dtype)
+        if not bool(need_state.any()):
+            return cert
+        forward = getattr(self._get_cri_solver(), "cri_at_motion_state", None)
+        if not callable(forward):
+            return cert
+        rows = torch.nonzero(need_state, as_tuple=False).reshape(-1)
+        sent = forward(q_next[rows], qd_sent[rows])
+        cri_state = torch.as_tensor(sent, device=device, dtype=torch.float32)
+        if cri_state.dim() == 1:
+            cri_state = cri_state.unsqueeze(0)
+        width = int(cri_state.shape[-1])
+        if cert is None:
+            cert = torch.zeros(n, width, device=device, dtype=torch.float32)
+        elif cert.shape[-1] != width:
+            widened = torch.zeros(n, width, device=device, dtype=torch.float32)
+            cols = min(int(cert.shape[-1]), width)
+            widened[:, :cols] = cert[:, :cols]
+            cert = widened
+        cert[rows] = cri_state[: int(rows.shape[0])].to(dtype=cert.dtype)
+        return cert
+
     def _apply_enabled_cri_filter(self, actions, row_mask=None):
         """Send one constant-velocity step. The filter writes ``qd_cmd``.
 
@@ -1026,6 +1086,9 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             solve_rows = mask
         qd_sent = qd_req[:, :7].clone()
         cri_req = None
+        cri_next = None
+        qd_lib = None
+        qd_from_filter = False
         if self._cri_filter_enabled and bool(solve_rows.any()):
             result = self._get_cri_solver().run_cri_filter(q[:n], qd_req)
             self._cri_solve_count += 1
@@ -1033,11 +1096,13 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
             if qd_lib is None:
                 qd_lib = qd_sent
             else:
+                qd_from_filter = True
                 qd_lib = torch.as_tensor(qd_lib, device=act.device, dtype=torch.float32)
                 if qd_lib.ndim == 1:
                     qd_lib = qd_lib.unsqueeze(0)
                 qd_lib = qd_lib[:n, :7]
             qd_sent = torch.where(solve_rows.unsqueeze(-1), qd_lib, qd_sent)
+            cri_next = result.get("cri_next") if isinstance(result, dict) else None
             cri_pre = result.get("cri_pre") if isinstance(result, dict) else None
             if cri_pre is not None:
                 cri_req = torch.as_tensor(cri_pre, device=act.device, dtype=torch.float32)
@@ -1061,13 +1126,21 @@ class IsaaclabPickPlaceCubePlateEnv(IsaaclabBaseEnv):
         self._cert_q = q_next.detach()
         self._cert_qd = qd_sent.detach()
         self._cert_rows = mask.detach()
-        forward = getattr(self._get_cri_solver(), "cri_at_motion_state", None)
-        if callable(forward):
-            sent = forward(q_next, qd_sent)
-            cri_sent = torch.as_tensor(sent, device=act.device, dtype=torch.float32)
-            if cri_sent.dim() == 1:
-                cri_sent = cri_sent.unsqueeze(0)
-            self._cert_cri = cri_sent[:n].detach()
+        # cri_next is CRI(q + qd_cmd * dt, qd_cmd) from this run_cri_filter call.
+        # AtMotionState runs only when that field is absent, or on rows that
+        # sent a different velocity than the DLL command.
+        self._cert_cri = IsaaclabPickPlaceCubePlateEnv._certificate_from_dll(
+            self,
+            cri_next,
+            qd_sent,
+            qd_lib,
+            qd_from_filter,
+            solve_rows,
+            mask,
+            q_next,
+            n,
+            act.device,
+        )
         if squeeze:
             merged = merged.squeeze(0)
         if torch.is_tensor(actions):

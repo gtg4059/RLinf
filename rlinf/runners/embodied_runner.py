@@ -619,6 +619,11 @@ class EmbodiedRunner:
                         self.actor.compute_advantages_and_returns().wait()
                     )
 
+                # interact() releases the train sim CUDA cache after the
+                # last chunk. Finish that before the actor forward.
+                if self.cfg.env.train.get("enable_offload", False):
+                    env_handle.wait()
+
                 # actor training.
                 with self.timer("actor_training"):
                     actor_training_handle: Handle = self.actor.run_training()

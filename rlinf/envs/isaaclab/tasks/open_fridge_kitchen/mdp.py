@@ -31,6 +31,9 @@ from isaaclab.managers import ActionTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 
+from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.arm_target import (
+    ramp_joint_target,
+)
 from rlinf.envs.isaaclab.tasks.open_fridge_kitchen.door import (
     compute_door_openness,
     door_hinge_angle_rad,
@@ -54,54 +57,34 @@ _FRIDGE_DOOR_JOINT = "fridge_door_joint"
 
 
 class CommitAbsoluteJointPositionAction(JointPositionAction):
-    """Absolute joint targets, then write that pose onto the arm.
+    """Absolute joint targets tracked by the arm PD across one control step.
 
-    After each physics step the arm degrees of freedom become the position
-    target and the velocity ``(target - q) / physics_dt``. Gripper and door
-    joints are left to the simulator. Matches Isaac Lab CRI-F ``commit_pose``.
+    The 15 Hz target is split over ``decimation`` physics steps. Joint
+    position and velocity in PhysX are left to the contact solver. CRI
+    still uses the commanded pose and the previous step's CRI.
     """
 
     def __init__(self, cfg: JointPositionActionCfg, env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
         self._q_at_command: torch.Tensor | None = None
-        self._install_pose_commit()
+        self._substep = 0
 
     def process_actions(self, actions: torch.Tensor) -> None:
         self._q_at_command = self._asset.data.joint_pos[:, self._joint_ids].clone()
+        self._substep = 0
         super().process_actions(actions)
 
-    def _install_pose_commit(self) -> None:
-        sim = self._env.sim
-        if getattr(sim, "_fridge_pose_commit_action", None) is self:
-            return
-        orig_step = sim.step
-
-        def step(render: bool = True):
-            orig_step(render=render)
-            self._commit_command_pose()
-
-        sim.step = step
-        sim._fridge_pose_commit_action = self
-
-    def _commit_command_pose(self) -> None:
+    def apply_actions(self) -> None:
         q0 = self._q_at_command
-        if q0 is None:
-            return
-        asset = self._asset
-        view = asset.root_physx_view
-        dt = float(self._env.physics_dt)
-        if dt <= 0.0:
-            return
-        pos = view.get_dof_positions().clone()
-        vel = view.get_dof_velocities().clone()
         target = self.processed_actions
-        if target.shape != q0.shape:
-            target = target.reshape_as(q0)
-        pos[:, self._joint_ids] = target
-        vel[:, self._joint_ids] = (target - q0) / dt
-        view.set_dof_positions(pos, indices=asset._ALL_INDICES)
-        view.set_dof_velocities(vel, indices=asset._ALL_INDICES)
-        self._env.sim.forward()
+        if q0 is None or target.shape != q0.shape:
+            self._asset.set_joint_position_target(target, joint_ids=self._joint_ids)
+            return
+        self._substep += 1
+        held = ramp_joint_target(
+            q0, target, self._substep, int(self._env.cfg.decimation)
+        )
+        self._asset.set_joint_position_target(held, joint_ids=self._joint_ids)
 
 
 @configclass

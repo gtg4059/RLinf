@@ -38,17 +38,18 @@ runner:
 
   only_eval: False
   # Eval and its videos run once before the first update, then every
-  # 100 steps, same cadence as checkpoints.
+  # 40 steps, same cadence as checkpoints.
   # save_interval must be a multiple of val_check_interval.
-  val_check_interval: 100
+  val_check_interval: 40
   eval_at_start: True
-  save_interval: 100
+  save_interval: 40
   weight_sync_interval: 1
 
   # Finetune the step-1100 actor. CRI tokens still use measured joint
-  # position and velocity from the previous step. cri_filter_enabled
-  # now rewrites the plant command with qd_cmd. The KL reference is
-  # still polaris_openpi_ckpt, snapshotted before this resume load.
+  # position and velocity from the previous step. A request CRI from
+  # 0.96 up to 1.99 is rewritten with qd_cmd. A request at or above
+  # 1.99 keeps the clipped target and rewinds to spawn. The KL reference
+  # is still polaris_openpi_ckpt, snapshotted before this resume load.
   resume_dir: ${oc.env:REPO_PATH,/workspace/RLinf}/logs/20261120-09:37:19-isaaclab_kitchen_open_fridge_ppo_openpi_pi05/isaaclab_kitchen_open_fridge_ppo_openpi_pi05/checkpoints/global_step_1100
   ckpt_path: null
 
@@ -96,10 +97,11 @@ env:
     # 72*2*(450/15) = 4320 chunks/rank.
     rollout_epoch: 2
     # 72 envs/GPU. 1 visible GPU → 72. 8 GPUs → 576.
-    # 96/GPU + micro 16 OOM'd by 53MB at a 900-step horizon: actor 59GB,
-    # Isaac 18.5GB. 80/GPU then OOM'd by 62MB on the actor update after
-    # the step-20 eval. The train script overrides this from the visible
-    # GPU count.
+    # The train script overrides this from the visible GPU count.
+    # After the collect, unused CUDA cache is returned. The Kit stays up.
+    enable_offload: true
+    offload_policy: cuda_cache
+    enable_init_offload: false
     total_num_envs: 72
     max_episode_steps: 450
     max_steps_per_rollout_epoch: 450
@@ -135,19 +137,24 @@ env:
       stand_height_m: 0.8
       robot_pos: [4.603651840801024, -1.4710035928444452, 0.8]
       robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-      # One physics step of 1/15 s. After it, PhysX arm joints are
-      # q + qd_cmd * dt and qd_cmd. The next CRI, joint position, and
-      # joint velocity are that pose. Overflow and rewind read that CRI.
-      sim_dt: 0.0666666667
-      decimation: 1
+      # PhysX takes eight 1/120 s substeps per 15 Hz command.
+      # The CRI filter and the joint-velocity observation use the motor
+      # velocity commanded over that 1/15 s. Substep oscillation is not
+      # an input. Rewind reads the request CRI.
+      sim_dt: 0.0083333333
+      decimation: 8
+      cri_step_dt: 0.0666666667
       cri_filter: True
       cri_filter_enabled: True
       cri_limit: 0.96
+      # Request peak in [cri_limit, cri_rollback_limit) uses qd_cmd.
+      # A peak at or above cri_rollback_limit keeps the clipped target
+      # and rewinds the arm to the spawn pose. The episode clock keeps
+      # running and that step pays 0. A door already past 0.2 stays open.
+      cri_rollback_limit: 1.99
       cbf_alpha: 0.02
-      cri_native_lib_root: /home/safetics/IsaacLab/source/isaaclab/isaaclab/assets/articulation
-      # Crossing the CRI limit rewinds the arm to the spawn pose.
-      # The episode clock keeps running and that step pays 0. A door
-      # already past 0.2 is left open, so the per-step +1 continues.
+      # Unset: CriSolver loads sfd_coreservice from the in-repo cri package
+      # (lib/<python>[-cu128]/), the same layout as Isaac Lab articulation.
       cri_exceed_mode: hard
       cri_soft_arm_limit: false
       cri_penalty_weight: 0.0
@@ -155,7 +162,7 @@ env:
       cri_rewind_penalty: 0.0
       cri_penalty_limit: 0.96
       # Within this gap the command filter is off, and overflow is not
-      # measured. Filter-on rows are judged at cri_penalty_limit.
+      # measured. Rows outside the gap rewind at cri_rollback_limit.
       cri_handle_relax_distance_m: 0.12
       cri_handle_relax_limit: 3.0
       cri_boundary_rewind: true
@@ -175,7 +182,7 @@ env:
         width: 224
     video_cfg:
       # Train rollouts do not write mp4. Eval writes mp4 every
-      # runner.val_check_interval step (100).
+      # runner.val_check_interval step (40).
       save_video: False
       info_on_video: True
       fps: 15
@@ -212,8 +219,10 @@ env:
   eval:
     # 2 epochs × 4 envs/GPU. 1 GPU → 8 episodes. 8 GPUs → 64.
     rollout_epoch: 2
-    # Second Isaac Kit stays resident during actor train. Keep this small
-    # (4/GPU). 1 GPU → 4. 8 GPUs → 32.
+    # The Kit process exits when evaluate() returns and starts again on
+    # the next eval. 4/GPU. 1 GPU → 4. 8 GPUs → 32.
+    enable_offload: true
+    offload_policy: shutdown
     total_num_envs: 4
     # 30s at 15 Hz, same horizon as train.
     max_episode_steps: 450
@@ -223,7 +232,7 @@ env:
     use_fixed_reset_state_ids: True
     init_params:
       # Same attempt rules and rewards as train. Env count stays small
-      # because this Isaac Kit stays up during the actor update.
+      # because this Kit is launched again at every eval.
       hold_after_done: False
       isaac_success_termination: false
       repeat_open_after_success: false
@@ -245,19 +254,24 @@ env:
       stand_height_m: 0.8
       robot_pos: [4.603651840801024, -1.4710035928444452, 0.8]
       robot_rot: [0.70710678, 0.0, 0.0, 0.70710678]
-      # One physics step of 1/15 s. After it, PhysX arm joints are
-      # q + qd_cmd * dt and qd_cmd. The next CRI, joint position, and
-      # joint velocity are that pose. Overflow and rewind read that CRI.
-      sim_dt: 0.0666666667
-      decimation: 1
+      # PhysX takes eight 1/120 s substeps per 15 Hz command.
+      # The CRI filter and the joint-velocity observation use the motor
+      # velocity commanded over that 1/15 s. Substep oscillation is not
+      # an input. Rewind reads the request CRI.
+      sim_dt: 0.0083333333
+      decimation: 8
+      cri_step_dt: 0.0666666667
       cri_filter: True
       cri_filter_enabled: True
       cri_limit: 0.96
+      # Request peak in [cri_limit, cri_rollback_limit) uses qd_cmd.
+      # A peak at or above cri_rollback_limit keeps the clipped target
+      # and rewinds the arm to the spawn pose. The episode clock keeps
+      # running and that step pays 0. A door already past 0.2 stays open.
+      cri_rollback_limit: 1.99
       cbf_alpha: 0.02
-      cri_native_lib_root: /home/safetics/IsaacLab/source/isaaclab/isaaclab/assets/articulation
-      # Crossing the CRI limit rewinds the arm to the spawn pose.
-      # The episode clock keeps running and that step pays 0. A door
-      # already past 0.2 is left open, so the per-step +1 continues.
+      # Unset: CriSolver loads sfd_coreservice from the in-repo cri package
+      # (lib/<python>[-cu128]/), the same layout as Isaac Lab articulation.
       cri_exceed_mode: hard
       cri_soft_arm_limit: false
       cri_penalty_weight: 0.0
@@ -265,7 +279,7 @@ env:
       cri_rewind_penalty: 0.0
       cri_penalty_limit: 0.96
       # Within this gap the command filter is off, and overflow is not
-      # measured. Filter-on rows are judged at cri_penalty_limit.
+      # measured. Rows outside the gap rewind at cri_rollback_limit.
       cri_handle_relax_distance_m: 0.12
       cri_handle_relax_limit: 3.0
       cri_boundary_rewind: true
@@ -339,8 +353,9 @@ rollout:
 actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
-  # 4320 % 16 == 0. Micro 32 doubled the update activation and OOM'd.
-  # Rollout is already offloaded here; the forward still needs 16.
+  # 4320 % 16 == 0. The expert-attention matmul missed 62MiB while
+  # the eval Kit stayed on the GPU. That Kit now exits after eval,
+  # and the train sim returns its CUDA cache before this update.
   micro_batch_size: 16
   # Per-rank chunks: (envs/GPU)*rollout_epoch*(450/15) = 72*2*30 = 4320.
   # 1 GPU → 4320. 8 GPUs → 34560. The train script recomputes this
